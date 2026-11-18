@@ -105,6 +105,43 @@ sudo udevadm control --reload-rules
 
 无需以 root 运行采集程序。`dialout` 组用于串口输入，不解决 CC 原生 USB 的访问权限问题。
 
+## 图形界面（GPUI 前端，可选）
+
+终端界面仍是默认前端；GPUI 图形版本作为可选 feature 编译，只在桌面平台（Windows / macOS / Linux x86_64、ARM64）可用，需要可用的 GPU（Linux 需要 Vulkan 以及 wayland/x11 运行库）。32 位与 ARMv6 目标不提供图形版本。
+
+```bash
+# 编译并运行图形版本（等价于 make build GUI=1）
+make gui
+make run-gui            # 用 --mock 数据打开窗口
+
+# Windows 上没有 GNU make 时，用 make.bat 的同一套目标
+make.bat gui
+make.bat run-gui
+
+# 也可以直接调用 cargo
+cargo build --features gui --bin iot-power-gui
+cargo run --features gui --bin iot-power-gui -- --mock
+```
+
+双击 iot-power-gui.exe（不带参数）会默认连接 CC 设备；没有设备时窗口内显示故障与原因，退出摘要写入目标数据库同目录的 `iot-power-gui.log`。
+
+图形版本的主界面全部可通过按钮或按键操作（括号内为等价按键）：
+
+| 按钮 | 作用 |
+| --- | --- |
+| 指标：电压 / 电流 / 功率 | 切换趋势图与统计口径（`1` / `2` / `3`） |
+| 窗口：10 s / 30 s / 60 s | 切换趋势时间窗（`[` / `]`） |
+| 配置 (c) | 修改缓存容量与软件记录速率（Tab 切换字段，Enter 应用，Esc 取消） |
+| 停止 / 新会话 (s) | 停止采集并进入会话保存 / 丢弃流程 |
+| 重置显示 (r) | 清空图表与统计，不重置会话计数 |
+| 帮助 (F1) | 显示全部按键与按钮说明（也可用 `?`，Esc 关闭） |
+| 全屏 (F11) | 切换窗口全屏 |
+| 退出 (q) | 打开保存 / 丢弃 / 取消对话框（`y` 保存、`n` 丢弃、Esc 取消，↑↓ 选择） |
+
+图形版本覆盖本地采集主界面：实时指标、趋势图、`1/2/3` 与 `[`/`]` 切换、`c` 配置、`s` 停止/新会话、`q` 退出（保存 / 丢弃 / 取消）、进度与错误提示，会话名支持中文输入。`--history` 与 `--client` 仍只提供终端界面；图形版本退出时和 TUI 一样打印一行汇总。
+
+`make build` 默认只编译终端版本（iot-power-tui），`make build GUI=1` 编译图形版本（iot-power-gui）；加 `RELEASE=1` 生成优化版本，例如 `make gui RELEASE=1` 或 `make.bat gui RELEASE=1`，产物在 `target/release/iot-power-gui`。发布工作流不启用 `gui` feature，因此现有二进制矩阵不受影响。
+
 ## 使用界面
 
 | 按键 | 操作 |
@@ -233,6 +270,8 @@ cargo test --locked
 cargo fmt -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked
+cargo check --features gui && cargo test --features gui  # 图形前端
+make check / make test      # 同时检查两种 feature（Windows 用 make.bat）
 python3 tests/tui_smoke.py  # Unix PTY 交互测试，需要 Python 3
 python3 tests/service_smoke.py  # HTTP、多客户端与远程 TUI
 python3 tests/service_transfer.py  # 大文件、下载互斥、取消与异常
@@ -243,12 +282,16 @@ python3 tests/service_config.py  # 设置、排空失败重试、配置冲突与
 
 | 模块 | 职责 |
 | --- | --- |
-| `src/main.rs`、`src/ui.rs` | 应用循环、布局与交互 |
+| `src/lib.rs`、`src/viewmodel.rs` | 共享库入口、前端无关视图模型 |
+| `src/bin/tui.rs`、`src/ui.rs` | 终端应用循环、布局与交互 |
+| `src/bin/gui.rs`、`src/gui/` | GPUI 图形前端（feature `gui`） |
+| `src/operation.rs` | 长任务：保存、丢弃、会话轮转 |
 | `src/history.rs`、`src/domain.rs` | 图表聚合、测量值与统计 |
 | `src/source/`、`src/protocol.rs` | 数据源、USB 帧解析与校准 |
 | `src/network.rs`、`src/client.rs` | HTTP API、会话快照、客户端网络工作线程 |
 | `src/runtime.rs`、`src/recording.rs` | 工作线程、双缓冲、软件降采样与配置校验 |
 | `src/storage.rs`、`src/workspace.rs` | SQLite、临时缓存和保存合并 |
+| `Makefile`、`make.bat` | 编译入口（`GUI=1` 选择 GPUI 版本） |
 | `tests/` | 终端交互测试 |
 
 测试使用合成数据。提交应说明用户可见行为、验证结果和硬件假设；涉及界面变更时附预览，涉及协议或数据库变化时说明兼容性。贡献约定见 [AGENTS.md](AGENTS.md)。

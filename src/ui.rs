@@ -1,6 +1,8 @@
-use crate::{
-    history,
-    runtime::{Shared, State},
+//! Terminal (ratatui) frontend. The shared view model lives in crate::viewmodel.
+use crate::history;
+pub use crate::viewmodel::{
+    state_label, validate_session_name, Action, Finish, Progress, SessionChoice, StateTone, Totals,
+    UiState, View,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -8,25 +10,6 @@ use ratatui::{
     widgets::{Axis, Block, Borders, Chart, Clear, Dataset, GraphType, Paragraph, Wrap},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Finish {
-    Save,
-    Discard,
-}
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Action {
-    None,
-    RequestExit,
-    Finish(Finish),
-    StopRestart,
-    Reset,
-    Configure,
-}
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SessionChoice {
-    Save,
-    Discard,
-}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DeleteChoice {
     Confirm,
@@ -36,6 +19,11 @@ pub struct DeletePrompt {
     pub choice: usize,
     pub busy: bool,
     pub error: Option<String>,
+}
+impl Default for DeletePrompt {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 impl DeletePrompt {
     pub fn new() -> Self {
@@ -113,7 +101,7 @@ impl SessionPrompt {
             KeyCode::Enter if self.choice == 1 => return Some(SessionChoice::Discard),
             KeyCode::Enter => {
                 let n = self.name.trim().to_string();
-                if !n.is_empty() && n.len() <= 128 && !n.chars().any(char::is_control) {
+                if validate_session_name(&n) {
                     return Some(SessionChoice::Save);
                 }
             }
@@ -142,24 +130,7 @@ impl SessionPrompt {
         modal(f, " 会话切换 ", &format!("保存旧会话并创建新会话？\n名称：{}\n输入名称后按 Enter 保存；n 直接丢弃。\n名称长度 1–128 字节。", self.name), Some(self.choice));
     }
 }
-pub struct UiState {
-    pub metric: usize,
-    pub window: usize,
-    pub dialog: Option<usize>,
-}
-impl Default for UiState {
-    fn default() -> Self {
-        Self {
-            metric: 1,
-            window: 1,
-            dialog: None,
-        }
-    }
-}
 impl UiState {
-    pub fn seconds(&self) -> u32 {
-        [10, 30, 60][self.window]
-    }
     pub fn key(&mut self, key: KeyEvent) -> Action {
         let exit = key.code == KeyCode::Char('q')
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL));
@@ -207,62 +178,11 @@ impl UiState {
         Action::None
     }
 }
-#[derive(Clone, Default)]
-pub struct Totals {
-    pub sessions: u64,
-    pub received: u64,
-    pub accepted: u64,
-    pub staged: u64,
-    pub gaps: u64,
-    pub invalid: u64,
-    pub dropped: u64,
-    pub error: Option<String>,
-}
-impl Totals {
-    pub fn add(&mut self, s: &Shared) {
-        self.sessions += u64::from(s.device.is_some());
-        self.received += s.received;
-        self.accepted += s.accepted;
-        self.staged += s.saved;
-        self.gaps += s.gaps;
-        self.invalid += s.invalid;
-        self.dropped += s.dropped;
-        if let Some(e) = &s.error {
-            self.error = Some(e.clone());
-        }
-    }
-}
-#[derive(Clone, Default)]
-pub struct Progress {
-    pub message: String,
-    pub done: u64,
-    pub total: u64,
-}
-pub struct View<'a> {
-    pub state: &'a Shared,
-    pub totals: &'a Totals,
-    pub settings: &'a UiState,
-    pub rate: f64,
-    pub target: &'a str,
-    pub remote: bool,
-    pub cache: &'a str,
-    pub progress: Option<&'a Progress>,
-    pub notice: Option<&'a str>,
-}
 fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
     Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
-}
-fn state_label(state: State) -> (&'static str, Color) {
-    match state {
-        State::Connecting => ("连接中", Color::Yellow),
-        State::Calibrating => ("读取校准", Color::Yellow),
-        State::Capturing => ("采集中", Color::Green),
-        State::Stopped => ("已停止", Color::Gray),
-        State::Fault => ("故障", Color::Red),
-    }
 }
 pub fn render(f: &mut Frame<'_>, v: View<'_>) {
     let area = f.area();
@@ -286,7 +206,13 @@ pub fn render(f: &mut Frame<'_>, v: View<'_>) {
             Constraint::Length(2),
         ])
         .split(area);
-        let (label, color) = state_label(v.state.state);
+        let (label, tone) = state_label(v.state.state);
+        let color = match tone {
+            StateTone::Warning => Color::Yellow,
+            StateTone::Active => Color::Green,
+            StateTone::Idle => Color::Gray,
+            StateTone::Fault => Color::Red,
+        };
         let device = v.state.device.as_deref().unwrap_or("等待设备");
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -615,6 +541,7 @@ impl ConfigEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{Shared, State};
     use ratatui::backend::TestBackend;
     #[test]
     fn settings_editor_validates_applies_and_cancels() {

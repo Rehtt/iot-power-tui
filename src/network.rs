@@ -240,15 +240,13 @@ pub fn decode_live(bytes: &[u8]) -> Result<Live> {
     );
     let mut live: Live = serde_json::from_slice(&bytes[14..14 + json_len])?;
     anyhow::ensure!(live.buckets.is_empty(), "duplicate live buckets");
-    let mut words = bytes[14 + json_len..].chunks_exact(8);
+    let (words, remainder) = bytes[14 + json_len..].as_chunks::<8>();
+    anyhow::ensure!(remainder.is_empty(), "invalid live lengths");
+    let mut next = 0;
     let mut word = || {
-        u64::from_le_bytes(
-            words
-                .next()
-                .expect("validated live length")
-                .try_into()
-                .unwrap(),
-        )
+        let chunk = words.get(next).expect("validated live length");
+        next += 1;
+        u64::from_le_bytes(*chunk)
     };
     for _ in 0..count {
         let time = word() as i64;
@@ -1044,7 +1042,14 @@ mod tests {
     #[test]
     fn export_reader_keeps_source_readonly_and_escapes_uri_metacharacters() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("capture?#%.db");
+        // Windows rejects "?" in file names, so only exercise the
+        // metacharacters a Windows path can actually contain.
+        let name = if cfg!(windows) {
+            "capture#%.db"
+        } else {
+            "capture?#%.db"
+        };
+        let path = dir.path().join(name);
         drop(crate::storage::open_database(path.to_str().unwrap()).unwrap());
         let conn = read_database(&path).unwrap();
         assert!(conn.execute("DELETE FROM sessions", []).is_err());

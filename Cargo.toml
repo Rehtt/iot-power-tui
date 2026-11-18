@@ -5,6 +5,25 @@ edition = "2021"
 license = "MIT"
 description = "A terminal application for IoT Power CC USB measurements, charts, and SQLite capture"
 
+[features]
+default = []
+# GPUI (GPU) frontend: builds the iot-power-gui binary. Off by default so the
+# terminal build, release matrix and ARM targets do not pull the GPU stack.
+gui = ["dep:gpui"]
+
+[lib]
+name = "iot_power_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "iot-power-tui"
+path = "src/bin/tui.rs"
+
+[[bin]]
+name = "iot-power-gui"
+path = "src/bin/gui.rs"
+required-features = ["gui"]
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -24,6 +43,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "time",
 tokio-util = { version = "0.7", features = ["io"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 futures-util = "0.3"
+
+# Pinned: upstream gpui has no post-0.2.2 crates.io release and the git main
+# branch API already diverges (see docs/gpui-ui-assessment.md section 4.6).
+gpui = { version = "=0.2.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

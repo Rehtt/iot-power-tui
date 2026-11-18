@@ -230,7 +230,7 @@ mod tests {
                     let remote = History::from_buckets(h.buckets());
                     let points = absolute_points(&remote, seconds, columns);
                     for &(time, values) in &baseline {
-                        if time < 609 && time - width + 1 >= t - i64::from(seconds) * 10 + 1 {
+                        if time < 609 && time - width >= t - i64::from(seconds) * 10 {
                             assert_eq!(
                                 points.iter().find(|p| p.0 == time),
                                 Some(&(time, values)),

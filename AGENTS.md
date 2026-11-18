@@ -2,9 +2,14 @@
 
 ## Project Structure & Module Organization
 
-This Rust terminal application collects IoT Power CC measurements.
+This Rust application collects IoT Power CC measurements. The terminal frontend is the default;
+an optional GPUI graphical frontend shares the same library.
 
-- `src/main.rs`: CLI, application loop, worker coordination, and terminal restoration.
+- `src/lib.rs`: shared library (module tree, CLI arguments, terminal guard).
+- `src/bin/tui.rs` and `src/ui.rs`: terminal application loop, layouts, and interaction.
+- `src/bin/gui.rs` and `src/gui/`: GPUI frontend behind the `gui` feature (`chart.rs` canvas chart, `dashboard.rs` state machine).
+- `src/viewmodel.rs`: frontend-independent view model (actions, totals, progress, session-name validation).
+- `src/operation.rs`: long-running save/discard/rotate operations shared by both frontends.
 - `src/domain.rs`: measurements and display metrics.
 - `src/recording.rs`: recording configuration, timestamp aggregation, and memory accounting.
 - `src/history.rs` and `src/ui.rs`: bounded chart aggregation, layouts, and exit dialog.
@@ -22,6 +27,9 @@ This Rust terminal application collects IoT Power CC measurements.
 Run from the repository root:
 
 ```bash
+make build                          # Terminal build (= cargo build)
+make gui                            # GPUI build (= cargo build --features gui --bin iot-power-gui)
+make check / make test / make lint  # Both feature sets (Windows: make.bat)
 cargo check                         # Type-check
 cargo test                          # Run tests
 cargo fmt -- --check                 # Check formatting
@@ -33,6 +41,7 @@ cargo run -- --service               # Headless USB capture + LAN API
 cargo run -- --client --addr 127.0.0.1:8080 # Remote TUI
 cargo run -- --replay samples.jsonl  # Replay measurements
 cargo run -- --port /dev/ttyACM0      # Serial JSONL, not CC USB
+cargo run --features gui --bin iot-power-gui -- --mock  # GPUI window, generated data
 ```
 
 On network failure, retry with `http://192.168.31.100:7890` as the HTTP(S) proxy.
@@ -47,7 +56,7 @@ Prefer deterministic tests without hardware. Cover framing, calibration ranges, 
 
 ## Commit & Pull Request Guidelines
 
-No established Git history exists. Use focused, imperative conventional-style subjects, such as `feat: add CC USB source`. PRs should explain user-visible behavior, validation commands, hardware assumptions, and protocol/database migrations. Link applicable issues; include sample TUI output for layout changes.
+Use focused, imperative conventional-style subjects, such as `feat: add CC USB source`. PRs should explain user-visible behavior, validation commands, hardware assumptions, and protocol/database migrations. Link applicable issues; include sample TUI output for layout changes.
 
 ## Security & Configuration Tips
 
