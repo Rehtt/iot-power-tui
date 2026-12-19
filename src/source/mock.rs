@@ -9,6 +9,8 @@ pub struct MockSource;
 impl DataSource for MockSource {
     fn run(self: Box<Self>, sink: &Sink) -> Result<()> {
         sink.ready("MOCK-CC".into(), "mock", Vec::new())?;
+        let device_id: std::sync::Arc<str> = "MOCK-CC".into();
+        let status: std::sync::Arc<str> = "mock".into();
         let mut t = 0.0_f64;
         let mut energy = 0.0;
         while !sink.stopped() {
@@ -19,12 +21,12 @@ impl DataSource for MockSource {
             energy += power_w * 0.1 / 3600.0;
             sink.measurement(Measurement {
                 timestamp: Utc::now(),
-                device_id: "MOCK-CC".into(),
+                device_id: device_id.clone(),
                 voltage_v,
                 current_a,
                 power_w,
                 energy_wh: energy,
-                status: "mock".into(),
+                status: status.clone(),
                 raw: Vec::new(),
             })?;
             std::thread::sleep(Duration::from_millis(100));

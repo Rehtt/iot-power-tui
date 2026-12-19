@@ -28,7 +28,7 @@ impl DataSource for ReplaySource {
             }
             let m: Measurement = serde_json::from_str(&line).context("decode replay JSONL")?;
             if !ready {
-                sink.ready(m.device_id.clone(), "replay", Vec::new())?;
+                sink.ready(m.device_id.to_string(), "replay", Vec::new())?;
                 ready = true;
             }
             if sink.stopped() {

@@ -10,7 +10,7 @@ Display reset changes only these statistics/history, not recording or energy.
 
 Recording uses two ownership-transferred buffers, each defaulting to 10,000,000
 bytes. Accounting includes `RecordedBatch`, allocated record-vector capacity,
-measurement strings/raw bytes, USB frame capacity and boxed aggregate metadata.
+raw bytes (shared device/status strings are not counted per record), USB frame capacity and boxed aggregate metadata.
 The resampler's one current aggregate, bounded ingress, deque/allocator bookkeeping,
 SQLite caches (8 MiB per capture writer) and display snapshots are additional memory; 20 MB is not an RSS cap.
 One complete input block can exceed a threshold; the already accepted ingress tail

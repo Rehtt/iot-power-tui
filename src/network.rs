@@ -132,7 +132,7 @@ impl Live {
         s.metrics = Arc::new(crate::domain::Metrics {
             latest: self.latest.as_ref().map(|m| crate::domain::Measurement {
                 timestamp: m.timestamp,
-                device_id: self.device.clone().unwrap_or_default(),
+                device_id: self.device.as_deref().unwrap_or_default().into(),
                 voltage_v: m.voltage_v,
                 current_a: m.current_a,
                 power_w: m.power_w,

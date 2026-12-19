@@ -158,8 +158,8 @@ impl Store {
                     // USB rows inherit the fixed device and timestamp status from
                     // their session. The detail view resolves both losslessly.
                     let inherit = self.usb
-                        && first.device_id == self.device
-                        && first.status == "estimated_timestamp";
+                        && *first.device_id == *self.device
+                        && &*first.status == "estimated_timestamp";
                     let device: &dyn rusqlite::ToSql = if inherit {
                         &rusqlite::types::Null
                     } else {

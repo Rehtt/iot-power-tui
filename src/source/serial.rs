@@ -42,7 +42,7 @@ impl DataSource for SerialSource {
                         serde_json::from_slice(&pending).context("decode serial JSONL")?;
                     m.raw = std::mem::take(&mut pending);
                     if !ready {
-                        sink.ready(m.device_id.clone(), "serial-jsonl", Vec::new())?;
+                        sink.ready(m.device_id.to_string(), "serial-jsonl", Vec::new())?;
                         ready = true;
                     }
                     sink.measurement(m)?;

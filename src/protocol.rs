@@ -1,4 +1,6 @@
 //! CC framing and calibration. No device control commands are implemented here.
+use std::sync::Arc;
+
 use anyhow::{bail, ensure, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 
@@ -110,7 +112,8 @@ fn validate(frame: &[u8], length: usize, kind: u8) -> Result<()> {
 
 pub struct Decoder {
     calibration: Calibration,
-    device: String,
+    device: Arc<str>,
+    status: Arc<str>,
     previous: Option<u32>,
     anchor: Option<DateTime<Utc>>,
     packet_offset: u64,
@@ -120,7 +123,8 @@ impl Decoder {
     pub fn new(calibration: Calibration, device: String) -> Self {
         Self {
             calibration,
-            device,
+            device: device.into(),
+            status: "estimated_timestamp".into(),
             previous: None,
             anchor: None,
             packet_offset: 0,
@@ -162,12 +166,12 @@ impl Decoder {
                         index as u32,
                         Measurement {
                             timestamp: anchor + TimeDelta::microseconds(elapsed),
-                            device_id: self.device.clone(),
+                            device_id: Arc::clone(&self.device),
                             voltage_v,
                             current_a,
                             power_w,
                             energy_wh: self.energy_wh,
-                            status: "estimated_timestamp".into(),
+                            status: Arc::clone(&self.status),
                             raw: Vec::new(),
                         },
                     ));
@@ -267,5 +271,14 @@ pub mod tests {
         let last = &third.samples.last().unwrap().1;
         assert!((last.energy_wh - last.power_w * 2399.0 * 0.0001 / 3600.0).abs() < 1e-15);
         assert!(decoder.decode(packet(3), now).is_err());
+    }
+
+    #[test]
+    fn samples_from_one_packet_share_device_and_status_allocations() {
+        let mut decoder = Decoder::new(Calibration::parse(&status()).unwrap(), "synthetic".into());
+        let batch = decoder.decode(packet(0), Utc::now()).unwrap();
+        let (a, b) = (&batch.samples[0].1, &batch.samples[1].1);
+        assert!(Arc::ptr_eq(&a.device_id, &b.device_id));
+        assert!(Arc::ptr_eq(&a.status, &b.status));
     }
 }

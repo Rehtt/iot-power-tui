@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Measurement {
     pub timestamp: DateTime<Utc>,
-    pub device_id: String,
+    pub device_id: std::sync::Arc<str>,
     pub voltage_v: f64,
     pub current_a: f64,
     pub power_w: f64,
     pub energy_wh: f64,
-    pub status: String,
+    pub status: std::sync::Arc<str>,
     pub raw: Vec<u8>,
 }
 

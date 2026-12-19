@@ -75,9 +75,7 @@ impl Record {
     }
     pub fn memory(&self) -> usize {
         let m = &self.measurement;
-        m.device_id.capacity()
-            + m.status.capacity()
-            + m.raw.capacity()
+        m.raw.capacity()
             + self
                 .aggregate
                 .as_ref()
