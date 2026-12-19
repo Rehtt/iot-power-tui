@@ -22,7 +22,7 @@ defaults:
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build TUI ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -87,13 +87,94 @@ jobs:
           fi
           file "target/$TARGET/release/iot-power-tui"
 
-      - name: Package binary and documentation
-        run: bash .github/scripts/package-release.sh "$TARGET" "$GITHUB_REF_NAME" "target/$TARGET/release/iot-power-tui"
+      - name: Package terminal binary and documentation
+        run: bash .github/scripts/package-release.sh "$TARGET" "$GITHUB_REF_NAME" tui
 
-      - name: Upload build artifact
+      - name: Upload terminal build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: binary-${{ matrix.target }}
+          name: tui-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  build-gui:
+    name: Build GUI ${{ matrix.target }}
+    # The GPUI frontend needs a 64-bit desktop GPU stack (Vulkan on Linux,
+    # Metal on macOS), so 32-bit and ARMv7 targets stay terminal-only.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # gpui links fontconfig, freetype and xcb at build time; libwayland,
+          # libxkbcommon and the Vulkan loader are loaded at runtime.
+          sudo apt-get install --yes \
+            build-essential pkg-config libudev-dev \
+            libfreetype6-dev libfontconfig1-dev \
+            libxcb1-dev libx11-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Ensure the macOS Metal toolchain
+        if: runner.os == 'macOS'
+        run: |
+          # Xcode 26 ships the Metal compiler as an optional component while
+          # gpui precompiles its macOS shaders with xcrun metal during the build.
+          if ! xcrun -sdk macosx metal --version > /dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain \
+              || sudo xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add "$TARGET"
+
+      - name: Check and test the GPUI frontend
+        run: |
+          cargo fmt -- --check
+          cargo check --locked --target "$TARGET" --features gui
+          cargo test --locked --target "$TARGET" --features gui
+          cargo clippy --locked --target "$TARGET" --all-targets --features gui -- -D warnings
+
+      - name: Build and smoke-test the GUI binary
+        run: |
+          cargo build --release --locked --target "$TARGET" --features gui --bin iot-power-gui
+          # --help parses the CLI and exits before any window or GPU state is created.
+          "./target/$TARGET/release/iot-power-gui" --help
+          file "target/$TARGET/release/iot-power-gui"
+
+      - name: Package GUI binary and documentation
+        run: bash .github/scripts/package-release.sh "$TARGET" "$GITHUB_REF_NAME" gui
+
+      - name: Upload GUI build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
           retention-days: 7
@@ -101,7 +182,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-gui]
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
@@ -113,7 +194,7 @@ jobs:
       - name: Download all platform archives
         uses: actions/download-artifact@v4
         with:
-          pattern: binary-*
+          pattern: '*-*'
           merge-multiple: true
           path: dist
 
@@ -121,12 +202,16 @@ jobs:
         working-directory: dist
         run: |
           shopt -s nullglob
-          archives=(*.tar.gz)
-          test "${#archives[@]}" -eq 6
-          for archive in "${archives[@]}"; do
+          tui_archives=(iot-power-tui-*.tar.gz)
+          gui_archives=(iot-power-gui-*.tar.gz)
+          # Keep in sync with the build matrices: six terminal targets plus the
+          # four 64-bit desktop targets that also ship the GPUI frontend.
+          test "${#tui_archives[@]}" -eq 6
+          test "${#gui_archives[@]}" -eq 4
+          for archive in "${tui_archives[@]}" "${gui_archives[@]}"; do
             tar -tzf "$archive" > /dev/null
           done
-          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum "${tui_archives[@]}" "${gui_archives[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - name: Publish archives and checksums

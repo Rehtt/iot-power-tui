@@ -3,7 +3,8 @@
 > 落地状态（2026-11-18）：已按本评估的方案 A 实施第一版——共享视图模型下沉到 `viewmodel`，
 > 长任务抽到 `operation`，新增 `gui` feature 与 `iot-power-gui`（GPUI 0.2.2），
 > 并用 `Makefile` / `make.bat`（`GUI=1`）在编译期选择前端。图形版本覆盖本地采集主界面；
-> `--history` 与 `--client` 仍只提供终端界面。
+> `--history` 与 `--client` 仍只提供终端界面。发布工作流已按 §4.5 的平台边界，为四个 64 位桌面目标
+> 同时产出 `iot-power-tui` 与 `iot-power-gui` 附件（32 位与 ARMv7 目标只发布终端版本）。
 
 调研日期：2026-11-18。评估基于本机实测（Windows 11 build 26300 / x86_64-pc-windows-msvc / Rust 1.99.1）与仓库源码阅读。
 所有"实测"数据都可以在 `work/gpui-probe/`（已被 `.gitignore` 忽略）中复现。
