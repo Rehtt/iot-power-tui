@@ -236,6 +236,113 @@ mod tests {
         assert_eq!(c.query_row("SELECT count(*) FROM measurements m JOIN frames f ON f.id=m.frame_id WHERE m.session_id<>f.session_id",[],|r|r.get::<_,u64>(0)).unwrap(),0);
         assert!(!workspace.directory.exists());
     }
+    /// Local capture -> save benchmark. Run with:
+    /// `cargo test --release --lib bench_staging_capture_and_import -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_staging_capture_and_import() {
+        use std::time::{Duration, Instant};
+        let packets: u32 = std::env::var("BENCH_PACKETS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3750);
+        let samples = packets as u64 * 800;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("final.db");
+        let mut workspace = CaptureWorkspace::new(target.to_str().unwrap()).unwrap();
+        let info = SessionInfo {
+            device: "synthetic".into(),
+            transport: "usb-cc",
+            calibration: status(),
+            received: chrono::Utc::now(),
+            name: None,
+        };
+        let mut store = Store::open_staging(
+            workspace.database.to_str().unwrap(),
+            &info,
+            crate::recording::Config::default(),
+        )
+        .unwrap();
+        let mut decoder = Decoder::new(Calibration::parse(&status()).unwrap(), info.device.clone());
+        let mut sampler = crate::recording::Resampler::new(10000);
+        let start = chrono::Utc::now();
+        let mut pending = Vec::new();
+        let mut writing = Duration::ZERO;
+        let mut write = |store: &mut Store, pending: &mut Vec<_>| {
+            let t = Instant::now();
+            store.insert_recorded(pending).unwrap();
+            writing += t.elapsed();
+            pending.clear();
+        };
+        let capture = Instant::now();
+        for id in 0..packets {
+            let received = start + chrono::TimeDelta::milliseconds(80 * id as i64);
+            let batch = decoder.decode(packet(id), received).unwrap();
+            pending.push(sampler.process(batch));
+            if pending.len() == 32 {
+                write(&mut store, &mut pending);
+            }
+        }
+        if let Some(record) = sampler.finish() {
+            pending.push(crate::recording::RecordedBatch {
+                frame: None,
+                records: vec![record],
+            });
+        }
+        write(&mut store, &mut pending);
+        store
+            .finish(&Shared {
+                accepted: samples,
+                saved: samples,
+                saved_source: samples,
+                ..Shared::default()
+            })
+            .unwrap();
+        drop(store);
+        let capture_time = capture.elapsed();
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let (db, wal) = (
+            size(&workspace.database),
+            size(&wal_path(&workspace.database)),
+        );
+        let save = Instant::now();
+        workspace.save(|_, _| {}).unwrap();
+        let save_time = save.elapsed();
+        let (final_db, final_wal) = (size(&target), size(&wal_path(&target)));
+        let rows: u64 = rusqlite::Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT count(*) FROM measurements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, samples);
+        println!("packets={packets} samples={samples}");
+        println!(
+            "capture_total_s={:.3} (decode+resample+write)",
+            capture_time.as_secs_f64()
+        );
+        println!(
+            "capture_write_s={:.3} (insert_recorded only)",
+            writing.as_secs_f64()
+        );
+        println!(
+            "capture_samples_per_s={:.0}",
+            samples as f64 / capture_time.as_secs_f64()
+        );
+        println!(
+            "capture_write_samples_per_s={:.0}",
+            samples as f64 / writing.as_secs_f64()
+        );
+        println!(
+            "capture_db_bytes={db} capture_wal_bytes={wal} staging_total_bytes={}",
+            db + wal
+        );
+        println!("save_s={:.3}", save_time.as_secs_f64());
+        println!("final_db_bytes={final_db} final_wal_bytes={final_wal} measurements_rows={rows}");
+        println!(
+            "bytes_per_sample staging={:.1} target={:.1}",
+            (db + wal) as f64 / samples as f64,
+            (final_db + final_wal) as f64 / samples as f64
+        );
+    }
     #[test]
     fn staging_rows_survive_without_checkpoint_for_fresh_readers() {
         let dir = tempfile::tempdir().unwrap();
