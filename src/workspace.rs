@@ -370,8 +370,14 @@ mod tests {
             (final_db + final_wal) as f64 / samples as f64
         );
     }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Checkpoint {
+        Truncate,
+        Passive,
+    }
     #[derive(Clone, Copy, Default)]
     struct Variant {
+        checkpoint: Option<Checkpoint>,
         journal_delete: bool,
         synchronous_normal: bool,
         defer_indexes: bool,
@@ -382,6 +388,8 @@ mod tests {
         close: std::time::Duration,
         peak_wal: u64,
         target_bytes: u64,
+        checkpoint: std::time::Duration,
+        wal_after_checkpoint: u64,
     }
     /// Test-only copy of `storage::import_capture` with tunable target settings.
     fn import_variant(source: &Path, target: &Path, variant: Variant) -> Timing {
@@ -412,6 +420,9 @@ mod tests {
         .unwrap();
         if variant.synchronous_normal {
             conn.execute_batch("PRAGMA synchronous=NORMAL;").unwrap();
+        }
+        if variant.checkpoint.is_some() {
+            conn.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
         }
         conn.execute(
             "ATTACH DATABASE ?1 AS pending",
@@ -502,6 +513,23 @@ mod tests {
         }
         tx.commit().unwrap();
         let commit = commit.elapsed();
+        let checkpoint_started = Instant::now();
+        if let Some(mode) = variant.checkpoint {
+            let mode = match mode {
+                Checkpoint::Truncate => "TRUNCATE",
+                Checkpoint::Passive => "PASSIVE",
+            };
+            let (busy, _log, _done): (i64, i64, i64) = conn
+                .query_row(&format!("PRAGMA main.wal_checkpoint({mode})"), [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(busy, 0);
+        }
+        let checkpoint = checkpoint_started.elapsed();
+        let wal_after_checkpoint = std::fs::metadata(wal_path(target))
+            .map(|m| m.len())
+            .unwrap_or(0);
         let close = Instant::now();
         conn.close().map_err(|(_, e)| e).unwrap();
         let close = close.elapsed();
@@ -513,6 +541,8 @@ mod tests {
             close,
             peak_wal: peak.load(Ordering::Relaxed),
             target_bytes: std::fs::metadata(target).unwrap().len(),
+            checkpoint,
+            wal_after_checkpoint,
         }
     }
     fn copy_staging(from: &Path, to: &Path) {
@@ -625,6 +655,121 @@ mod tests {
                 timing.peak_wal,
                 timing.target_bytes
             );
+        }
+    }
+    fn median(values: &[f64]) -> f64 {
+        let mut v = values.to_vec();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+    /// Auto-checkpoint in commit vs deferred checkpoint. Run with:
+    /// `cargo test --release --lib bench_import_checkpoint -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_import_checkpoint() {
+        use std::time::Instant;
+        const RUNS: usize = 5;
+        let packets = bench_packets();
+        let samples = packets as u64 * 800;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace =
+            CaptureWorkspace::new(dir.path().join("unused.db").to_str().unwrap()).unwrap();
+        capture_staging(&workspace, packets);
+        let staging = workspace.directory.clone();
+        // Pre-populated target for the append scenario.
+        let base = dir.path().join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        crate::storage::import_capture(
+            &staging.join("capture.db"),
+            &base.join("final.db"),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_target_counts(&base.join("final.db"), samples, packets as u64);
+        println!(
+            "packets={packets} samples={samples} base_db_bytes={} base_wal_bytes={}",
+            std::fs::metadata(base.join("final.db")).unwrap().len(),
+            std::fs::metadata(wal_path(&base.join("final.db")))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        );
+        let names = ["A import_capture", "B TRUNCATE", "C PASSIVE"];
+        let scenarios = ["fresh", "append"];
+        let mut totals = vec![vec![Vec::new(); 3]; 2];
+        let mut meta = vec![vec![(0_u64, 0_u64, 0_u64); 3]; 2];
+        for run in 0..RUNS {
+            for (si, scenario) in scenarios.iter().enumerate() {
+                for vi in 0..3 {
+                    let d = dir.path().join(format!("r{run}_{si}_{vi}"));
+                    copy_staging(&staging, &d);
+                    let target = d.join("final.db");
+                    if si == 1 {
+                        std::fs::copy(base.join("final.db"), &target).unwrap();
+                        let base_wal = wal_path(&base.join("final.db"));
+                        if base_wal.exists() {
+                            std::fs::copy(base_wal, wal_path(&target)).unwrap();
+                        }
+                    }
+                    let (total, commit, ckpt, wal_left);
+                    if vi == 0 {
+                        let t = Instant::now();
+                        crate::storage::import_capture(&d.join("capture.db"), &target, |_, _| {})
+                            .unwrap();
+                        total = t.elapsed();
+                        (commit, ckpt, wal_left) = (None, None, 0);
+                    } else {
+                        let mode = if vi == 1 {
+                            Checkpoint::Truncate
+                        } else {
+                            Checkpoint::Passive
+                        };
+                        let t = import_variant(
+                            &d.join("capture.db"),
+                            &target,
+                            Variant {
+                                checkpoint: Some(mode),
+                                ..Variant::default()
+                            },
+                        );
+                        total = t.total;
+                        (commit, ckpt, wal_left) =
+                            (Some(t.commit), Some(t.checkpoint), t.wal_after_checkpoint);
+                    }
+                    let mult = 1 + si as u64;
+                    assert_target_counts(&target, samples * mult, packets as u64 * mult);
+                    let target_bytes = std::fs::metadata(&target).unwrap().len();
+                    let wal_final = std::fs::metadata(wal_path(&target))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    println!(
+                        "RUN {run} {scenario} {} total_s={:.3} commit_s={} checkpoint_s={} wal_left_before_close={wal_left} wal_after_close={wal_final} target_bytes={target_bytes}",
+                        names[vi],
+                        total.as_secs_f64(),
+                        commit.map_or("n/a".into(), |c| format!("{:.3}", c.as_secs_f64())),
+                        ckpt.map_or("n/a".into(), |c| format!("{:.3}", c.as_secs_f64())),
+                    );
+                    totals[si][vi].push(total.as_secs_f64());
+                    meta[si][vi] = (target_bytes, wal_left, wal_final);
+                    std::fs::remove_dir_all(&d).unwrap();
+                }
+            }
+        }
+        for (si, scenario) in scenarios.iter().enumerate() {
+            let a = median(&totals[si][0]);
+            for vi in 0..3 {
+                let v = &totals[si][vi];
+                let min = v.iter().cloned().fold(f64::MAX, f64::min);
+                let max = v.iter().cloned().fold(0.0, f64::max);
+                let med = median(v);
+                println!(
+                    "SUMMARY {scenario} {} median_s={med:.3} min_s={min:.3} max_s={max:.3} vs_A={:+.1}% target_bytes={} wal_left_before_close={} wal_after_close={}",
+                    names[vi],
+                    (med / a - 1.0) * 100.0,
+                    meta[si][vi].0,
+                    meta[si][vi].1,
+                    meta[si][vi].2
+                );
+            }
         }
     }
     #[test]
