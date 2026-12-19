@@ -11,7 +11,7 @@ pub struct CaptureWorkspace {
 }
 impl CaptureWorkspace {
     pub fn suggested_name(&self) -> Result<String> {
-        let conn = rusqlite::Connection::open(&self.database)?;
+        let conn = crate::network::read_database(&self.database)?;
         let row: Option<(String, String)> = conn.query_row(
             "SELECT started_at,coalesce(ended_at,started_at) FROM sessions ORDER BY id DESC LIMIT 1",
             [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -168,6 +168,92 @@ mod tests {
                 .get::<_, u64>(0))
                 .unwrap(),
             6400
+        );
+    }
+    fn populate_staging(path: &Path, n: u32) {
+        let info = SessionInfo {
+            device: "synthetic".into(),
+            transport: "usb-cc",
+            calibration: status(),
+            received: chrono::Utc::now(),
+            name: None,
+        };
+        let mut store = Store::open_staging(
+            path.to_str().unwrap(),
+            &info,
+            crate::recording::Config::default(),
+        )
+        .unwrap();
+        let mut decoder = Decoder::new(Calibration::parse(&status()).unwrap(), info.device.clone());
+        for id in 0..n {
+            let batch = decoder.decode(packet(id), chrono::Utc::now()).unwrap();
+            store.insert_batches(&[batch]).unwrap();
+        }
+        store
+            .finish(&Shared {
+                accepted: n as u64 * 800,
+                saved: n as u64 * 800,
+                saved_source: n as u64 * 800,
+                ..Shared::default()
+            })
+            .unwrap();
+    }
+    fn wal_path(database: &Path) -> PathBuf {
+        let mut name = database.as_os_str().to_owned();
+        name.push("-wal");
+        PathBuf::from(name)
+    }
+    #[test]
+    fn staging_capture_stays_in_wal_and_imports_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("final.db");
+        let mut workspace = CaptureWorkspace::new(target.to_str().unwrap()).unwrap();
+        populate_staging(&workspace.database, 20);
+        let id: i64 = crate::network::read_database(&workspace.database)
+            .unwrap()
+            .query_row("SELECT id FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        crate::storage::update_staging_session_name(&workspace.database, id, "renamed").unwrap();
+        assert!(!workspace.suggested_name().unwrap().is_empty());
+        // Every writer is closed: nothing may have been checkpointed into capture.db.
+        assert!(std::fs::metadata(&workspace.database).unwrap().len() < 64 * 1024);
+        assert!(
+            std::fs::metadata(wal_path(&workspace.database))
+                .unwrap()
+                .len()
+                > 1024 * 1024
+        );
+        workspace.save(|_, _| {}).unwrap();
+        let c = rusqlite::Connection::open(&target).unwrap();
+        let counts: (u64, u64, u64) = c
+            .query_row(
+                "SELECT (SELECT count(*) FROM measurements),(SELECT count(*) FROM frames),(SELECT count(*) FROM sessions WHERE name='renamed')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (16000, 20, 1));
+        assert_eq!(c.query_row("SELECT count(*) FROM measurements m JOIN frames f ON f.id=m.frame_id WHERE m.session_id<>f.session_id",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        assert!(!workspace.directory.exists());
+    }
+    #[test]
+    fn staging_rows_survive_without_checkpoint_for_fresh_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace =
+            CaptureWorkspace::new(dir.path().join("final.db").to_str().unwrap()).unwrap();
+        populate_staging(&workspace.database, 3);
+        let c = crate::network::read_database(&workspace.database).unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM measurements", [], |r| r
+                .get::<_, u64>(0))
+                .unwrap(),
+            2400
+        );
+        assert!(
+            std::fs::metadata(wal_path(&workspace.database))
+                .unwrap()
+                .len()
+                > 0
         );
     }
     #[test]

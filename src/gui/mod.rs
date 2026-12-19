@@ -39,7 +39,7 @@ fn run_inner(args: &Args) -> Result<()> {
     let target = workspace.target.display().to_string();
     let cache = workspace.database.display().to_string();
     let config = args.config();
-    let runtime = crate::runtime::Runtime::start_config(args.source(), cache.clone(), config);
+    let runtime = crate::runtime::Runtime::start_staging(args.source(), cache.clone(), config);
     let args = args.clone();
     let summary = Arc::new(Mutex::new(None::<Summary>));
     let handle = summary.clone();

@@ -228,7 +228,7 @@ impl Dashboard {
         self.rate_at = Instant::now();
         self.rate_count = 0;
         self.rate = 0.0;
-        let runtime = Runtime::start_config(self.args.source(), self.cache.clone(), self.config);
+        let runtime = Runtime::start_staging(self.args.source(), self.cache.clone(), self.config);
         self.shared = runtime.shared.clone();
         self.runtime = Some(runtime);
     }

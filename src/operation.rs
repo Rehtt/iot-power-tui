@@ -51,13 +51,13 @@ pub fn begin_operation(
                 OperationKind::Rotate { save, name } => {
                     if save {
                         runtime.ensure_saved()?;
-                        let conn = rusqlite::Connection::open(&workspace.database)?;
+                        let conn = crate::network::read_database(&workspace.database)?;
                         let id: i64 = conn.query_row(
                             "SELECT id FROM sessions ORDER BY id DESC LIMIT 1",
                             [],
                             |r| r.get(0),
                         )?;
-                        storage::update_session_name(&workspace.database, id, &name)?;
+                        storage::update_staging_session_name(&workspace.database, id, &name)?;
                         progress.lock().unwrap().message = "保存旧会话到目标数据库".into();
                         workspace.save(|done, total| {
                             let mut p = progress.lock().unwrap();

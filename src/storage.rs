@@ -37,6 +37,8 @@ pub struct Store {
     session_id: i64,
     device: String,
     usb: bool,
+    /// Per-run staging database: never checkpointed here; the later import copies the rows.
+    staging: bool,
     insert_sql: std::collections::HashMap<(bool, usize), String>,
     #[cfg(test)]
     sequence: u64,
@@ -50,7 +52,15 @@ impl Store {
         Self::open_config(path, info, Config::default())
     }
     pub fn open_config(path: &str, info: &SessionInfo, config: Config) -> Result<Self> {
-        let mut conn = open_database(path)?;
+        Self::open_with(path, info, config, false)
+    }
+    /// Open a per-run staging database. It is never checkpointed, including on
+    /// close, because `import_capture` copies its rows into the target database.
+    pub fn open_staging(path: &str, info: &SessionInfo, config: Config) -> Result<Self> {
+        Self::open_with(path, info, config, true)
+    }
+    fn open_with(path: &str, info: &SessionInfo, config: Config, staging: bool) -> Result<Self> {
+        let mut conn = open_database_with(path, staging)?;
         let tx = conn.transaction()?;
         tx.execute("INSERT INTO sessions(device_id,started_at,transport,calibration,calibration_received_at,timestamp_basis,outcome,name) VALUES (?1,?2,?3,?4,?2,?5,'incomplete',?6)",params![info.device,info.received.to_rfc3339(),info.transport,info.calibration,if info.transport=="usb-cc" {"estimated: first packet reception, 100 us/sample, packet counter"} else {"source timestamp"},info.name.clone().unwrap_or_default()])?;
         let session_id = tx.last_insert_rowid();
@@ -68,6 +78,7 @@ impl Store {
             session_id,
             device: info.device.clone(),
             usb: info.transport == "usb-cc",
+            staging,
             insert_sql: std::collections::HashMap::new(),
             #[cfg(test)]
             sequence: 0,
@@ -248,16 +259,43 @@ impl Store {
             && status.dropped == 0
             && status.accepted == status.saved_source;
         self.conn.execute("UPDATE sessions SET ended_at=?2,outcome=?3,error=?4,received_count=?5,accepted_count=?6,saved_count=?7,missing_packets=?8,invalid_samples=?9,dropped_samples=?10,discarded_bytes=?11,saved_source_count=?12 WHERE id=?1",params![self.session_id,chrono::Utc::now().to_rfc3339(),if complete{"complete"}else{"incomplete"},status.error,status.received,status.accepted,status.saved,status.gaps,status.invalid,status.dropped,status.discarded_bytes,status.saved_source])?;
-        // Commits already fsync the WAL. Backfill only after the session ends,
-        // rather than making every capacity write also copy pages to the SD DB.
-        // PASSIVE leaves pinned exports intact; their WAL pages stay available.
-        self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
+        // Commits already fsync the WAL. Service databases are backfilled only
+        // after the session ends, rather than making every capacity write also
+        // copy pages to the SD DB. PASSIVE leaves pinned exports intact; their
+        // WAL pages stay available. Staging databases skip this: the import
+        // reads the WAL directly and the directory is deleted afterwards, so a
+        // checkpoint would only write every page twice.
+        if !self.staging {
+            self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
+        }
         Ok(())
     }
 }
 
 /// Initialize/migrate without creating a capture session.
 pub fn open_database(path: &str) -> Result<Connection> {
+    open_database_with(path, false)
+}
+
+/// Disable every checkpoint (automatic, and on close) for this connection.
+fn disable_checkpoints(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    Ok(())
+}
+
+/// Writable connection to an existing staging database that never checkpoints.
+pub fn open_staging_connection(path: &std::path::Path) -> Result<Connection> {
+    let conn = Connection::open(path).context("open staging database")?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))?;
+    disable_checkpoints(&conn)?;
+    Ok(conn)
+}
+
+fn open_database_with(path: &str, staging: bool) -> Result<Connection> {
     if let Some(parent) = std::path::Path::new(path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -266,6 +304,9 @@ pub fn open_database(path: &str) -> Result<Connection> {
     }
     let mut conn = Connection::open(path).context("open measurement database")?;
     conn.busy_timeout(std::time::Duration::from_secs(2))?;
+    if staging {
+        disable_checkpoints(&conn)?;
+    }
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-8192; PRAGMA wal_autocheckpoint=0;",
     )?;
@@ -347,7 +388,8 @@ pub(crate) fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS frames(id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id), packet_id INTEGER, received_at TEXT NOT NULL, raw BLOB NOT NULL, missing_before INTEGER NOT NULL, invalid_samples INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS measurements_session ON measurements(session_id);
         CREATE INDEX IF NOT EXISTS measurements_frame ON measurements(frame_id);
-        CREATE INDEX IF NOT EXISTS measurements_end_frame ON measurements(end_frame_id);
+        DROP INDEX IF EXISTS measurements_end_frame;
+        CREATE INDEX IF NOT EXISTS measurements_end_frame_nn ON measurements(end_frame_id) WHERE end_frame_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS frames_session ON frames(session_id);
         CREATE UNIQUE INDEX IF NOT EXISTS frames_sequence ON frames(session_id,capture_sequence); PRAGMA user_version=2;")?;
     if version < 2 {
@@ -376,9 +418,10 @@ pub fn import_capture(
     let mut conn = Connection::open(target).context("open save destination")?;
     conn.busy_timeout(std::time::Duration::from_secs(2))?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+    // Read-only: importing must not write or checkpoint the staging database.
     conn.execute(
         "ATTACH DATABASE ?1 AS pending",
-        params![source.to_str().context("non-UTF8 capture path")?],
+        params![crate::network::read_only_uri(source)?],
     )?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     initialize_schema(&tx)?;
@@ -487,7 +530,15 @@ pub fn validate_session_name(name: &str) -> Result<String> {
 }
 
 pub fn update_session_name(path: &std::path::Path, id: i64, name: &str) -> Result<()> {
-    let mut conn = Connection::open(path)?;
+    set_session_name(&mut Connection::open(path)?, id, name)
+}
+
+/// Same as `update_session_name` for a staging database, without checkpointing.
+pub fn update_staging_session_name(path: &std::path::Path, id: i64, name: &str) -> Result<()> {
+    set_session_name(&mut open_staging_connection(path)?, id, name)
+}
+
+fn set_session_name(conn: &mut Connection, id: i64, name: &str) -> Result<()> {
     let tx = conn.transaction()?;
     let mut name = validate_session_name(name)?;
     if name.is_empty() {
@@ -516,8 +567,10 @@ pub fn delete_session(path: &std::path::Path, id: i64) -> Result<()> {
         r.get(0)
     })?;
     ensure!(exists == 1, "session not found");
-    // The frame_id/end_frame_id indexes are created by initialize_schema. They
-    // make SQLite's foreign-key checks during frame deletion logarithmic.
+    // The frame_id index and the partial end_frame_id index (rows with
+    // end_frame_id IS NOT NULL) are created by initialize_schema. The partial
+    // index serves the foreign-key child lookup, which only probes non-NULL
+    // values, so frame deletion stays logarithmic.
     tx.execute("DELETE FROM measurements WHERE session_id=?1", [id])
         .context("delete session measurements")?;
     tx.execute("DELETE FROM frames WHERE session_id=?1", [id])
@@ -657,6 +710,56 @@ mod tests {
                 .unwrap(),
             5.0
         );
+    }
+    #[test]
+    fn service_store_finish_checkpoints_wal_into_main_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.db");
+        let now = chrono::Utc::now();
+        let info = SessionInfo {
+            device: "synthetic".into(),
+            transport: "usb-cc",
+            calibration: status(),
+            received: now,
+            name: None,
+        };
+        let mut store = Store::open(path.to_str().unwrap(), &info).unwrap();
+        let mut decoder = Decoder::new(Calibration::parse(&status()).unwrap(), info.device.clone());
+        for id in 0..10 {
+            let batch = decoder.decode(packet(id), now).unwrap();
+            store.insert_batches(&[batch]).unwrap();
+        }
+        let before = std::fs::metadata(&path).unwrap().len();
+        assert!(before < 64 * 1024);
+        store.finish(&Shared::default()).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 512 * 1024);
+    }
+    #[test]
+    fn end_frame_index_is_partial_and_replaces_the_full_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(open_database(path.to_str().unwrap()).unwrap());
+        // Recreate the full index that earlier releases built.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP INDEX measurements_end_frame_nn; CREATE INDEX measurements_end_frame ON measurements(end_frame_id);").unwrap();
+        drop(conn);
+        let conn = open_database(path.to_str().unwrap()).unwrap();
+        let indexes: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'measurements_end_frame%'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(indexes, ["measurements_end_frame_nn"]);
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM measurements WHERE end_frame_id=?1",
+                [1],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("measurements_end_frame_nn"), "{plan}");
     }
     #[test]
     fn aggregate_import_maps_both_frame_ends_and_preserves_history() {

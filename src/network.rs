@@ -427,9 +427,9 @@ async fn rotate(
     }
     received.await.map_err(internal)?
 }
-pub fn read_database(path: &std::path::Path) -> Result<rusqlite::Connection> {
-    // URI mode applies read-only to the source alone; attached export databases
-    // can still be writable. Encode metacharacters so paths cannot add URI options.
+/// Read-only SQLite URI for `path`. Metacharacters are percent-encoded so paths
+/// cannot add URI options.
+pub fn read_only_uri(path: &std::path::Path) -> Result<String> {
     use std::fmt::Write;
     let mut uri = String::from("file:");
     for byte in path.to_str().context("non-UTF8 database path")?.bytes() {
@@ -440,8 +440,13 @@ pub fn read_database(path: &std::path::Path) -> Result<rusqlite::Connection> {
         }
     }
     uri.push_str("?mode=ro");
+    Ok(uri)
+}
+pub fn read_database(path: &std::path::Path) -> Result<rusqlite::Connection> {
+    // URI mode applies read-only to the source alone; attached export databases
+    // can still be writable.
     let conn = rusqlite::Connection::open_with_flags(
-        uri,
+        read_only_uri(path)?,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )?;
     conn.busy_timeout(Duration::from_secs(2))?;

@@ -59,7 +59,7 @@ fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut config = args.config();
     let mut editor: Option<ui::ConfigEditor> = None;
-    let mut runtime = Some(Runtime::start_config(
+    let mut runtime = Some(Runtime::start_staging(
         args.source(),
         cache_label.clone(),
         config,
@@ -96,7 +96,7 @@ fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
                     if let OperationKind::Reconfigure(next) = kind {
                         totals.add(&shared.lock().unwrap());
                         config = next;
-                        runtime = Some(Runtime::start_config(
+                        runtime = Some(Runtime::start_staging(
                             args.source(),
                             cache_label.clone(),
                             config,
@@ -119,7 +119,7 @@ fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
                         rate_at = Instant::now();
                         rate_count = 0;
                         rate = 0.0;
-                        runtime = Some(Runtime::start_config(
+                        runtime = Some(Runtime::start_staging(
                             args.source(),
                             workspace.as_ref().unwrap().database.display().to_string(),
                             config,

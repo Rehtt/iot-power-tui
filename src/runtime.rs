@@ -91,12 +91,17 @@ struct Recovery {
     pending: VecDeque<RecordedBatch>,
     db: String,
     config: Config,
+    staging: bool,
 }
 impl Recovery {
     fn write(&mut self, shared: &Arc<Mutex<Shared>>) -> Result<()> {
         if self.store.is_none() {
             if let Some(info) = &self.info {
-                let store = Store::open_config(&self.db, info, self.config)?;
+                let store = if self.staging {
+                    Store::open_staging(&self.db, info, self.config)?
+                } else {
+                    Store::open_config(&self.db, info, self.config)?
+                };
                 shared.lock().unwrap().session_id = Some(store.session_id());
                 self.store = Some(store);
             }
@@ -141,7 +146,15 @@ impl Runtime {
     pub fn start(source: Box<dyn DataSource>, db: String) -> Self {
         Self::start_config(source, db, Config::default())
     }
+    /// Write directly to a final database, checkpointing when the session ends.
     pub fn start_config(source: Box<dyn DataSource>, db: String, config: Config) -> Self {
+        Self::start_with(source, db, config, false)
+    }
+    /// Write to a per-run staging database that is imported later and never checkpointed.
+    pub fn start_staging(source: Box<dyn DataSource>, db: String, config: Config) -> Self {
+        Self::start_with(source, db, config, true)
+    }
+    fn start_with(source: Box<dyn DataSource>, db: String, config: Config, staging: bool) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             config,
             ..Shared::default()
@@ -159,6 +172,7 @@ impl Runtime {
                 pending: VecDeque::new(),
                 db,
                 config,
+                staging,
             };
             let mut failed = false;
             while let Ok(job) = job_rx.recv() {
