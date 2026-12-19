@@ -311,12 +311,21 @@ fn open_database_with(path: &str, staging: bool) -> Result<Connection> {
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-8192; PRAGMA wal_autocheckpoint=0;",
     )?;
     let tx = conn.transaction()?;
-    initialize_schema(&tx)?;
+    initialize_schema_with(&tx, !staging)?;
     tx.commit()?;
     Ok(conn)
 }
 
 pub(crate) fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    initialize_schema_with(tx, true)
+}
+
+/// `measurement_indexes = false` is used for staging capture databases. Each
+/// indexed measurement row costs three extra B-tree updates on the (SD card)
+/// capture path, and staging is only read by rowid, by sessions, and through
+/// `frames_sequence`. The import target is initialized with the indexes, so
+/// saved databases have them.
+fn initialize_schema_with(tx: &rusqlite::Transaction<'_>, measurement_indexes: bool) -> Result<()> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY,device_id TEXT,started_at TEXT NOT NULL,ended_at TEXT);
         CREATE TABLE IF NOT EXISTS measurements(id INTEGER PRIMARY KEY,session_id INTEGER NOT NULL,ts TEXT NOT NULL,device_id TEXT,voltage_v REAL,current_a REAL,power_w REAL,energy_wh REAL,status TEXT,raw BLOB);")?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -385,11 +394,13 @@ pub(crate) fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
             ))?;
         }
     }
+    if measurement_indexes {
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS measurements_session ON measurements(session_id);
+            CREATE INDEX IF NOT EXISTS measurements_frame ON measurements(frame_id);
+            DROP INDEX IF EXISTS measurements_end_frame;
+            CREATE INDEX IF NOT EXISTS measurements_end_frame_nn ON measurements(end_frame_id) WHERE end_frame_id IS NOT NULL;")?;
+    }
     tx.execute_batch("CREATE TABLE IF NOT EXISTS frames(id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id), packet_id INTEGER, received_at TEXT NOT NULL, raw BLOB NOT NULL, missing_before INTEGER NOT NULL, invalid_samples INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS measurements_session ON measurements(session_id);
-        CREATE INDEX IF NOT EXISTS measurements_frame ON measurements(frame_id);
-        DROP INDEX IF EXISTS measurements_end_frame;
-        CREATE INDEX IF NOT EXISTS measurements_end_frame_nn ON measurements(end_frame_id) WHERE end_frame_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS frames_session ON frames(session_id);
         CREATE UNIQUE INDEX IF NOT EXISTS frames_sequence ON frames(session_id,capture_sequence); PRAGMA user_version=2;")?;
     if version < 2 {
@@ -733,6 +744,48 @@ mod tests {
         assert!(before < 64 * 1024);
         store.finish(&Shared::default()).unwrap();
         assert!(std::fs::metadata(&path).unwrap().len() > 512 * 1024);
+    }
+    fn index_names(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+    #[test]
+    fn staging_database_omits_measurement_indexes_but_keeps_frame_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = SessionInfo {
+            device: "synthetic".into(),
+            transport: "usb-cc",
+            calibration: vec![1, 2],
+            received: chrono::Utc::now(),
+            name: None,
+        };
+        let staging = dir.path().join("staging.db");
+        let store =
+            Store::open_staging(staging.to_str().unwrap(), &info, Config::default()).unwrap();
+        drop(store);
+        let names = index_names(&Connection::open(&staging).unwrap());
+        assert!(
+            !names.iter().any(|n| n.starts_with("measurements_")),
+            "{names:?}"
+        );
+        assert!(names.contains(&"frames_sequence".to_string()), "{names:?}");
+        assert!(names.contains(&"frames_session".to_string()), "{names:?}");
+
+        let normal = dir.path().join("normal.db");
+        let store = Store::open(normal.to_str().unwrap(), &info).unwrap();
+        drop(store);
+        let names = index_names(&Connection::open(&normal).unwrap());
+        for n in [
+            "measurements_session",
+            "measurements_frame",
+            "measurements_end_frame_nn",
+        ] {
+            assert!(names.contains(&n.to_string()), "{n} missing: {names:?}");
+        }
     }
     #[test]
     fn end_frame_index_is_partial_and_replaces_the_full_index() {

@@ -234,6 +234,20 @@ mod tests {
             .unwrap();
         assert_eq!(counts, (16000, 20, 1));
         assert_eq!(c.query_row("SELECT count(*) FROM measurements m JOIN frames f ON f.id=m.frame_id WHERE m.session_id<>f.session_id",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        for index in [
+            "measurements_session",
+            "measurements_frame",
+            "measurements_end_frame_nn",
+        ] {
+            let found: u64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "saved database is missing {index}");
+        }
         assert!(!workspace.directory.exists());
     }
     /// Local capture -> save benchmark. Run with:

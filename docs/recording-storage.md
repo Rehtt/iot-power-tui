@@ -26,6 +26,8 @@ buffer write. Keep the `.db-wal` with the database while capture is running; use
 API for a standalone snapshot. Long sessions therefore require extra WAL disk space.
 SQLite allocator status counters are disabled at build time to reduce mutex overhead;
 this does not disable thread safety or durability.
+Staging capture databases omit the `measurements` secondary indexes to avoid three
+extra B-tree updates per row; the saved database is built with them.
 
 There is **no timed measurement flush**. Session metadata may be written earlier.
 Stop, normal exit, configuration application and active download explicitly drain
