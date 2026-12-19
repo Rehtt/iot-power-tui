@@ -250,20 +250,20 @@ mod tests {
         }
         assert!(!workspace.directory.exists());
     }
-    /// Local capture -> save benchmark. Run with:
-    /// `cargo test --release --lib bench_staging_capture_and_import -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_staging_capture_and_import() {
-        use std::time::{Duration, Instant};
-        let packets: u32 = std::env::var("BENCH_PACKETS")
+    fn bench_packets() -> u32 {
+        std::env::var("BENCH_PACKETS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(3750);
+            .unwrap_or(3750)
+    }
+    /// Fills `workspace.database` like a live capture. Returns (total capture
+    /// time, time spent in `insert_recorded`).
+    fn capture_staging(
+        workspace: &CaptureWorkspace,
+        packets: u32,
+    ) -> (std::time::Duration, std::time::Duration) {
+        use std::time::{Duration, Instant};
         let samples = packets as u64 * 800;
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("final.db");
-        let mut workspace = CaptureWorkspace::new(target.to_str().unwrap()).unwrap();
         let info = SessionInfo {
             device: "synthetic".into(),
             transport: "usb-cc",
@@ -313,7 +313,20 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let capture_time = capture.elapsed();
+        (capture.elapsed(), writing)
+    }
+    /// Local capture -> save benchmark. Run with:
+    /// `cargo test --release --lib bench_staging_capture_and_import -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_staging_capture_and_import() {
+        use std::time::Instant;
+        let packets = bench_packets();
+        let samples = packets as u64 * 800;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("final.db");
+        let mut workspace = CaptureWorkspace::new(target.to_str().unwrap()).unwrap();
+        let (capture_time, writing) = capture_staging(&workspace, packets);
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         let (db, wal) = (
             size(&workspace.database),
@@ -356,6 +369,263 @@ mod tests {
             (db + wal) as f64 / samples as f64,
             (final_db + final_wal) as f64 / samples as f64
         );
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Variant {
+        journal_delete: bool,
+        synchronous_normal: bool,
+        defer_indexes: bool,
+    }
+    struct Timing {
+        total: std::time::Duration,
+        commit: std::time::Duration,
+        close: std::time::Duration,
+        peak_wal: u64,
+        target_bytes: u64,
+    }
+    /// Test-only copy of `storage::import_capture` with tunable target settings.
+    fn import_variant(source: &Path, target: &Path, variant: Variant) -> Timing {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::Instant;
+        let started = Instant::now();
+        let peak = std::sync::Arc::new(AtomicU64::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let poller = {
+            let (peak, stop, wal) = (peak.clone(), stop.clone(), wal_path(target));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+                    peak.fetch_max(len, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+        };
+        let mut conn = rusqlite::Connection::open(target).unwrap();
+        let journal = if variant.journal_delete {
+            "DELETE"
+        } else {
+            "WAL"
+        };
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode={journal};"
+        ))
+        .unwrap();
+        if variant.synchronous_normal {
+            conn.execute_batch("PRAGMA synchronous=NORMAL;").unwrap();
+        }
+        conn.execute(
+            "ATTACH DATABASE ?1 AS pending",
+            [crate::network::read_only_uri(source).unwrap()],
+        )
+        .unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        crate::storage::initialize_schema(&tx).unwrap();
+        if variant.defer_indexes {
+            tx.execute_batch(
+                "DROP INDEX measurements_session; DROP INDEX measurements_frame; DROP INDEX measurements_end_frame_nn;",
+            )
+            .unwrap();
+        }
+        tx.execute_batch(
+            "CREATE TEMP TABLE session_map(old_id INTEGER PRIMARY KEY,new_id INTEGER NOT NULL);",
+        )
+        .unwrap();
+        let columns_for = |table: &str| -> Vec<String> {
+            tx.prepare(&format!("PRAGMA pending.table_info({table})"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .into_iter()
+                .filter(|n| n != "id")
+                .collect()
+        };
+        let session_columns = columns_for("sessions").join(",");
+        let old_ids = tx
+            .prepare("SELECT id FROM pending.sessions ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for old in old_ids {
+            tx.execute(&format!("INSERT INTO main.sessions({session_columns}) SELECT {session_columns} FROM pending.sessions WHERE id=?1"), [old]).unwrap();
+            tx.execute(
+                "INSERT INTO session_map VALUES (?1,?2)",
+                [old, tx.last_insert_rowid()],
+            )
+            .unwrap();
+        }
+        let offset: i64 = tx
+            .query_row("SELECT coalesce(max(id),0) FROM main.frames", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let frame_columns = columns_for("frames");
+        let frame_select = frame_columns
+            .iter()
+            .map(|n| {
+                if n == "session_id" {
+                    "s.new_id".into()
+                } else {
+                    format!("f.{n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        tx.execute(&format!("INSERT INTO main.frames(id,{}) SELECT f.id+?1,{frame_select} FROM pending.frames f JOIN session_map s ON s.old_id=f.session_id", frame_columns.join(",")), [offset]).unwrap();
+        let measurement_columns = columns_for("measurements");
+        let measurement_select = measurement_columns
+            .iter()
+            .map(|n| match n.as_str() {
+                "session_id" => "s.new_id".into(),
+                "frame_id" | "end_frame_id" => {
+                    format!("CASE WHEN m.{n} IS NULL THEN NULL ELSE m.{n}+?1 END")
+                }
+                _ => format!("m.{n}"),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut last = 0_i64;
+        loop {
+            let end: Option<i64> = tx.query_row("SELECT max(id) FROM (SELECT id FROM pending.measurements WHERE id>?1 ORDER BY id LIMIT 4096)", [last], |r| r.get(0)).unwrap();
+            let Some(end) = end else { break };
+            tx.execute(&format!("INSERT INTO main.measurements({}) SELECT {measurement_select} FROM pending.measurements m JOIN session_map s ON s.old_id=m.session_id WHERE m.id>?2 AND m.id<=?3 ORDER BY m.id", measurement_columns.join(",")), rusqlite::params![offset, last, end]).unwrap();
+            last = end;
+        }
+        let commit = Instant::now();
+        if variant.defer_indexes {
+            tx.execute_batch("CREATE INDEX measurements_session ON measurements(session_id); CREATE INDEX measurements_frame ON measurements(frame_id); CREATE INDEX measurements_end_frame_nn ON measurements(end_frame_id) WHERE end_frame_id IS NOT NULL;").unwrap();
+        }
+        tx.commit().unwrap();
+        let commit = commit.elapsed();
+        let close = Instant::now();
+        conn.close().map_err(|(_, e)| e).unwrap();
+        let close = close.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        poller.join().unwrap();
+        Timing {
+            total: started.elapsed(),
+            commit,
+            close,
+            peak_wal: peak.load(Ordering::Relaxed),
+            target_bytes: std::fs::metadata(target).unwrap().len(),
+        }
+    }
+    fn copy_staging(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for name in ["capture.db", "capture.db-wal"] {
+            std::fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+    }
+    fn assert_target_counts(target: &Path, samples: u64, frames: u64) {
+        let c = rusqlite::Connection::open(target).unwrap();
+        let counts: (u64, u64) = c
+            .query_row(
+                "SELECT (SELECT count(*) FROM measurements),(SELECT count(*) FROM frames)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (samples, frames));
+        let indexes: u64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name LIKE 'measurements_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 3);
+    }
+    /// Where does save time go? Run with:
+    /// `cargo test --release --lib bench_import_breakdown -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_import_breakdown() {
+        use std::time::Instant;
+        let packets = bench_packets();
+        let samples = packets as u64 * 800;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace =
+            CaptureWorkspace::new(dir.path().join("unused.db").to_str().unwrap()).unwrap();
+        capture_staging(&workspace, packets);
+        let staging = workspace.directory.clone();
+        println!("packets={packets} samples={samples}");
+        let fresh = |name: &str| {
+            let d = dir.path().join(name);
+            copy_staging(&staging, &d);
+            d
+        };
+        // 1a. import_capture as-is (commit and close are not separable; peak WAL polled).
+        {
+            let d = fresh("v1a");
+            let target = d.join("final.db");
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let peak = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let poller = {
+                let (stop, peak, wal) = (stop.clone(), peak.clone(), wal_path(&target));
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+                        peak.fetch_max(len, std::sync::atomic::Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                })
+            };
+            let t = Instant::now();
+            crate::storage::import_capture(&d.join("capture.db"), &target, |_, _| {}).unwrap();
+            let total = t.elapsed();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            poller.join().unwrap();
+            assert_target_counts(&target, samples, packets as u64);
+            println!(
+                "RESULT 1a import_capture total_s={:.3} peak_wal={} target_bytes={}",
+                total.as_secs_f64(),
+                peak.load(std::sync::atomic::Ordering::Relaxed),
+                std::fs::metadata(&target).unwrap().len()
+            );
+        }
+        let variants = [
+            ("1b baseline(copy)", Variant::default()),
+            (
+                "2 journal=DELETE",
+                Variant {
+                    journal_delete: true,
+                    ..Variant::default()
+                },
+            ),
+            (
+                "3 deferred indexes",
+                Variant {
+                    defer_indexes: true,
+                    ..Variant::default()
+                },
+            ),
+            (
+                "4 synchronous=NORMAL",
+                Variant {
+                    synchronous_normal: true,
+                    ..Variant::default()
+                },
+            ),
+        ];
+        for (i, (name, variant)) in variants.into_iter().enumerate() {
+            let d = fresh(&format!("v{i}"));
+            let target = d.join("final.db");
+            let timing = import_variant(&d.join("capture.db"), &target, variant);
+            assert_target_counts(&target, samples, packets as u64);
+            println!(
+                "RESULT {name} total_s={:.3} commit_s={:.3} close_s={:.3} peak_wal={} target_bytes={}",
+                timing.total.as_secs_f64(),
+                timing.commit.as_secs_f64(),
+                timing.close.as_secs_f64(),
+                timing.peak_wal,
+                timing.target_bytes
+            );
+        }
     }
     #[test]
     fn staging_rows_survive_without_checkpoint_for_fresh_readers() {
