@@ -228,33 +228,38 @@ JSONL 每行一个测量对象，以下是合成示例：
 
 ## Tag 自动构建与发布
 
-推送新 tag 后，GitHub Actions 的 `Release binaries` 工作流会编译并测试两种前端，全部成功后创建 GitHub Release：终端版本 `iot-power-tui` 覆盖下表全部目标；图形版本 `iot-power-gui` 覆盖四个 64 位桌面目标（Linux x86_64/ARM64、macOS Intel/Apple Silicon），32 位与 ARMv7 目标只提供终端版本。
+GitHub Actions 使用附注标签（annotated tag）的名称作为 GitHub Release 标题，使用标签的完整附注作为 Markdown 正文，自动去掉签名。轻量标签、空附注或标签名与 Cargo 版本不一致时，工作流会在构建前停止。带预发布后缀的版本（例如 `v0.2.0-beta.1`）自动标记为 **Pre-release**，保留当前稳定版的 **Latest** 标记。
 
 | 平台 | 架构 / Rust target | 构建 runner | Release 产物 |
 | --- | --- | --- | --- |
 | Linux | x86_64 / `x86_64-unknown-linux-gnu` | Ubuntu 22.04 x86_64 | TUI + GUI |
 | Linux | ARM64 / `aarch64-unknown-linux-gnu` | Ubuntu 22.04 ARM64 | TUI + GUI |
 | Linux | 32 位 x86 / `i686-unknown-linux-gnu` | Ubuntu 22.04 x86_64 + multilib | TUI |
-| Linux | 32 位 ARMv7 / `armv7-unknown-linux-gnueabihf` | Ubuntu 22.04 x86_64 + ARM 交叉编译器 / QEMU | TUI |
+| Linux | 32 位 ARMv7 / `armv7-unknown-linux-gnueabihf` | Ubuntu 22.04 x86_64 + ARM 交叉编译器 | TUI |
 | macOS | Intel / `x86_64-apple-darwin` | macOS 15 Intel | TUI + GUI |
 | macOS | Apple Silicon / `aarch64-apple-darwin` | macOS 15 ARM64 | TUI + GUI |
 
+发版前更新 `Cargo.toml` 的版本号（不带 `v`），执行 `cargo check` 同步 `Cargo.lock`，并提交已验证的代码。用中文写明本版改动、兼容性和升级步骤。下面以现有 Beta 草稿为例，`-F` 在创建标签时读取草稿，`--cleanup=verbatim` 保留 Markdown 标题。后续版本可使用任意本地文件，CI 只读取标签附注。
+
 ```bash
-# 先将包含工作流的代码提交并推送到 GitHub；然后创建并推送版本 tag
-# 将 v0.2.0 替换为本次版本号
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin v0.2.0
+tag=v0.2.0-beta.1
+git tag -a "$tag" --cleanup=verbatim -F .github/releases/v0.2.0-beta.1.md HEAD
+git show --no-patch "$tag"
+
+# 确认提交和正文无误，准备公开发布后再推送
+git push origin master
+git push origin "refs/tags/$tag"
 ```
 
-任何 tag 名都能触发，推荐 `v版本号`。工作流固定使用 Rust 1.93.1 和 `Cargo.lock`；每个目标执行 fmt、check、test、Clippy、release 编译及 `--help` 验证。64 位目标原生构建，i686 使用 multilib 编译并在 x86_64 runner 上运行，ARMv7 使用交叉编译器并通过 QEMU 运行测试与 `--help`。图形版本的四个目标都在各自 runner 上原生编译，检查命令追加 `--features gui`；Linux runner 会安装 freetype、fontconfig、libxcb 等编译依赖。ARM64 runner 适用于本项目的 GitHub 公共仓库。
+工作流固定使用 Rust 1.93.1 和 `Cargo.lock`。各目标执行格式检查、编译检查、Clippy 和 Release 构建。64 位目标运行单元测试并验证 `--help`、`--version`，Linux x86_64 额外使用终端版发布二进制运行 TUI 和服务冒烟测试。i686 和 ARMv7 交叉编译测试程序，跳过运行验证。
 
 Release 附件包含六个 `iot-power-tui-<tag>-<target>.tar.gz`、四个 `iot-power-gui-<tag>-<target>.tar.gz` 和一个 `SHA256SUMS`。压缩包内含可执行文件、MIT 许可证、README 与协议/API 文档。Linux 版本要求 glibc 2.35 或更新版本（例如 Ubuntu 22.04+）；64 位版本还需要 `libudev.so.1`，32 位版本使用内置 libusb 的 netlink 后端；macOS 部署目标为 11.0，产物未做 Apple 签名或公证。图形版本另外需要可用的 GPU 驱动与 `libvulkan.so.1`（Linux），并在 wayland 或 x11 桌面会话中运行；没有图形环境时请使用终端版本。
 
-可用 `uname -m` 选择 Linux 架构：`x86_64` 对应 x86_64，`aarch64` 对应 ARM64，`i386` / `i686` 对应 i686（CPU 需支持 SSE2），`armv7l` 对应 ARMv7 **hard-float**。ARMv7 包不适用于 ARMv6、ARM soft-float 或 MIPS 设备；QEMU 测试不替代 32 位 USB 实机验证。
+可用 `uname -m` 选择 Linux 架构：`x86_64` 对应 x86_64，`aarch64` 对应 ARM64，`i386` / `i686` 对应 i686（CPU 需支持 SSE2），`armv7l` 对应 ARMv7 **hard-float**。ARMv7 包不适用于 ARMv6、ARM soft-float 或 MIPS 设备；32 位 USB 仍需实机验证。
 
 下载对应架构与前端（`tui` / `gui`）的压缩包后，可用 `sha256sum --ignore-missing -c SHA256SUMS`（Linux）校验，再解压执行包内的 `./iot-power-tui --help` 或 `./iot-power-gui --help`；图形版本用 `--mock` 可在没有设备时打开窗口。macOS 可用 `shasum -a 256 <压缩包>` 与校验文件比对。
 
-工作流只在发布 job 中授予 `contents: write`，使用内置 `GITHUB_TOKEN`，无需额外 secret。失败时可在 Actions 中重新运行该 tag 的工作流；上传完成前保留 draft，重跑会补齐并覆盖同名附件。tag 构建定义见 [release.yml](.github/workflows/release.yml)。
+工作流只在发布 job 中授予 `contents: write`，使用内置 `GITHUB_TOKEN`，无需额外 secret。失败时可在 Actions 中重新运行该 tag 的工作流；上传完成前保留草稿，重跑会补齐并覆盖草稿内的同名附件。已公开的版本禁止覆盖，修订时需使用新版本号。tag 构建定义见 [release.yml](.github/workflows/release.yml)。
 
 ## 开发与贡献
 

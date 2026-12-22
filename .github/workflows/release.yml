@@ -3,7 +3,7 @@ name: Release binaries
 on:
   push:
     tags:
-      - '**'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
 
 permissions:
   contents: read
@@ -21,7 +21,49 @@ defaults:
     shell: bash
 
 jobs:
+  prepare:
+    name: Validate tag and release notes
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A shallow checkout of the event commit can omit the annotated tag object.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check package version and release notes
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -er '.packages[0].version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version to match Cargo.toml"
+            exit 1
+          fi
+          if [[ "$(git cat-file -t "$GITHUB_REF")" != tag ]]; then
+            echo "::error::Use an annotated tag (git tag -a) with release notes"
+            exit 1
+          fi
+          if [[ "$(git rev-parse "$GITHUB_REF^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Tag does not point to the checked-out commit"
+            exit 1
+          fi
+          message=$(git tag --list "$GITHUB_REF_NAME" --format='%(contents)')
+          signature=$(git tag --list "$GITHUB_REF_NAME" --format='%(contents:signature)')
+          message=${message%"$signature"}
+          printf '%s\n' "${message%$'\n'}" > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::The tag annotation must contain release notes"
+            exit 1
+          fi
+
+      - name: Save validated tag annotation
+        uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
   build:
+    needs: prepare
     name: Build TUI ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -70,9 +112,7 @@ jobs:
         run: |
           cargo fmt -- --check
           cargo check --locked --target "$TARGET"
-          # Cross-compiled test binaries cannot be executed without a target
-          # runner. Still compile them so test-only code is checked.
-          if [[ "$TARGET" == "x86_64-unknown-linux-gnu" || "$TARGET" == "x86_64-apple-darwin" || "$TARGET" == "aarch64-apple-darwin" ]]; then
+          if [[ "$TARGET" != i686-* && "$TARGET" != armv7-* ]]; then
             cargo test --locked --target "$TARGET"
           else
             cargo test --locked --target "$TARGET" --no-run
@@ -82,10 +122,21 @@ jobs:
       - name: Build release binary
         run: |
           cargo build --release --locked --target "$TARGET"
-          if [[ "$TARGET" == "x86_64-unknown-linux-gnu" || "$TARGET" == "x86_64-apple-darwin" || "$TARGET" == "aarch64-apple-darwin" ]]; then
-            cargo run --release --locked --target "$TARGET" -- --help
+          binary="target/$TARGET/release/iot-power-tui"
+          if [[ "$TARGET" != i686-* && "$TARGET" != armv7-* ]]; then
+            "$binary" --help
+            test "$("$binary" --version)" = "iot-power-tui ${GITHUB_REF_NAME#v}"
           fi
-          file "target/$TARGET/release/iot-power-tui"
+          file "$binary"
+
+      - name: Exercise terminal and service with synthetic data
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          export IOT_POWER_BINARY="$PWD/target/$TARGET/release/iot-power-tui"
+          python3 tests/tui_smoke.py
+          for script in tests/service_*.py; do
+            python3 "$script"
+          done
 
       - name: Package terminal binary and documentation
         run: bash .github/scripts/package-release.sh "$TARGET" "$GITHUB_REF_NAME" tui
@@ -100,6 +151,7 @@ jobs:
           compression-level: 0
 
   build-gui:
+    needs: prepare
     name: Build GUI ${{ matrix.target }}
     # The GPUI frontend needs a 64-bit desktop GPU stack (Vulkan on Linux,
     # Metal on macOS), so 32-bit and ARMv7 targets stay terminal-only.
@@ -164,9 +216,10 @@ jobs:
       - name: Build and smoke-test the GUI binary
         run: |
           cargo build --release --locked --target "$TARGET" --features gui --bin iot-power-gui
-          # --help parses the CLI and exits before any window or GPU state is created.
-          "./target/$TARGET/release/iot-power-gui" --help
-          file "target/$TARGET/release/iot-power-gui"
+          binary="target/$TARGET/release/iot-power-gui"
+          "$binary" --help
+          test "$("$binary" --version)" = "iot-power-gui ${GITHUB_REF_NAME#v}"
+          file "$binary"
 
       - name: Package GUI binary and documentation
         run: bash .github/scripts/package-release.sh "$TARGET" "$GITHUB_REF_NAME" gui
@@ -191,6 +244,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Download validated tag annotation
+        uses: actions/download-artifact@v4
+        with:
+          name: notes
       - name: Download all platform archives
         uses: actions/download-artifact@v4
         with:
@@ -216,11 +273,20 @@ jobs:
 
       - name: Publish archives and checksums
         run: |
-          if gh release view -- "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload --clobber -- "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS
-          else
-            gh release create --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME" -- "$GITHUB_REF_NAME"
-            gh release upload --clobber -- "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS
+          tag="$GITHUB_REF_NAME"
+          notes=release-notes.md
+          flags=(--prerelease=false)
+          if [[ "${tag%%+*}" == *-* ]]; then
+            flags=(--prerelease --latest=false)
           fi
-          # Publish only after all assets were uploaded; also recovers a failed draft upload.
-          gh release edit --draft=false -- "$GITHUB_REF_NAME"
+
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [[ "$draft" != true ]]; then
+              echo "::error::Release $tag is already public. Refusing to replace its assets."
+              exit 1
+            fi
+          else
+            gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "$notes" "${flags[@]}"
+          fi
+          gh release upload "$tag" --clobber dist/*.tar.gz dist/SHA256SUMS
+          gh release edit "$tag" --draft=false --title "$tag" --notes-file "$notes" "${flags[@]}"

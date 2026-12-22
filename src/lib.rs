@@ -30,6 +30,7 @@ use crossterm::{
 use std::io::stdout;
 
 #[derive(Parser, Debug, Clone)]
+#[command(version)]
 #[command(name="iot-power-tui",about="IoT Power CC USB 终端采集工具",group(ArgGroup::new("source").args(["usb","mock","replay","port","list_devices"]).required(false)))]
 #[command(group(ArgGroup::new("input_or_mode").args(["usb", "mock", "replay", "port", "list_devices", "service", "client", "history","recover","discard_pending","pending"]).required(true).multiple(true)))]
 #[command(group(ArgGroup::new("remote").args(["service", "client"])))]

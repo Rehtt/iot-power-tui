@@ -58,6 +58,25 @@ Prefer deterministic tests without hardware. Cover framing, calibration ranges, 
 
 Use focused, imperative conventional-style subjects, such as `feat: add CC USB source`. PRs should explain user-visible behavior, validation commands, hardware assumptions, and protocol/database migrations. Link applicable issues; include sample TUI output for layout changes.
 
+## Tag 发版注意事项
+
+- 标签使用 `v<版本号>`，例如 `v0.2.0-beta.1`，去掉 `v` 后必须与 `Cargo.toml`、`Cargo.lock` 的应用版本一致。先完成版本修改、上述检查和本地提交，再给最终提交创建标签。修改工作流时还应运行 actionlint。
+- 必须创建附注标签（annotated tag）。附注使用中文 Markdown，包含版本定位、相对上一版本的改动、破坏性变更及升级步骤、验证范围和已知限制。CI 将完整附注用作 GitHub Release 正文，轻量标签或空附注会使发版失败。
+- 可以先在文件中起草附注，再用 `git tag -a --cleanup=verbatim -F` 创建标签，保留 Markdown 标题和换行。仓库中的 `.github/releases/v0.2.0-beta.1.md` 可作本次输入草稿，CI 的发布正文以标签附注为准。
+
+```bash
+# 在已检查并提交的发版提交上创建标签
+git tag -a v0.2.0-beta.1 --cleanup=verbatim -F .github/releases/v0.2.0-beta.1.md
+# 确认对象类型为 tag，检查附注全文及目标提交
+git cat-file -t refs/tags/v0.2.0-beta.1
+git show --no-patch v0.2.0-beta.1
+git rev-parse 'v0.2.0-beta.1^{commit}' HEAD
+```
+
+- 推送标签会触发构建并公开发布。确认用户授权包含公开发版后，推送对应分支和单个标签。用户只要求准备或本地提交时，保留在本地。已经获得的授权无需重复确认。
+- 带 `-beta.1`、`-rc.1` 等预发布后缀的标签会标记为 Pre-release，并保留稳定版的 Latest 标记。推送前核对后缀，避免误发正式版。
+- 已公开版本的标签和附件不得覆盖，修订时使用新版本号。上传失败时可重跑工作流补齐草稿附件，公开发布后工作流会拒绝覆盖。
+
 ## Security & Configuration Tips
 
 Never commit captured device data, credentials, or runtime databases. `data/`, `work/`, `target/`, and `.iot-power-pending/` are ignored. CC USB access uses the targeted udev rule in README; `dialout` applies to serial input. Validate incoming lengths, calibration values, and sample ranges. Do not add device-output or firmware commands to acquisition code.
