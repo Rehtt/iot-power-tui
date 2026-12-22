@@ -27,7 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # A shallow checkout of the event commit can omit the annotated tag object.
+          # Checking out the tag ref can rewrite it to the peeled event commit.
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Check package version and release notes
