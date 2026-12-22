@@ -17,6 +17,7 @@ pub enum Action {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SessionChoice {
+    Cancel,
     Save,
     Discard,
 }

@@ -1,5 +1,5 @@
 //! Terminal (ratatui/crossterm) frontend entry point.
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use clap::Parser;
 use crossterm::{
     event::{self, Event, KeyEventKind},
@@ -8,9 +8,9 @@ use crossterm::{
 };
 use iot_power_tui::{
     archive, client, network,
-    operation::{begin_operation, Operation, OperationKind},
-    runtime::{Runtime, State},
-    source, ui, workspace, Args, TerminalGuard,
+    operation::{Capture, Event as CaptureEvent, OperationKind},
+    runtime::State,
+    source, ui, Args, TerminalGuard,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
@@ -29,11 +29,14 @@ fn main() -> Result<()> {
         args.device.is_none() || args.usb || args.service,
         "--device requires USB"
     );
+    if args.handle_pending()? {
+        return Ok(());
+    }
     if args.list_devices {
         return source::usb::list_devices();
     }
     if args.history {
-        return show_history(&args.db);
+        return show_history(&args.data_dir);
     }
     if args.service {
         return network::run(&args);
@@ -45,113 +48,53 @@ fn main() -> Result<()> {
         args.usb || args.mock || args.replay.is_some() || args.port.is_some(),
         "choose --usb, --mock, --replay, --port, --service or --client"
     );
-    let workspace = workspace::CaptureWorkspace::new(&args.db)?;
-    let cache = workspace.database.display().to_string();
-    run_tui(&args, workspace).with_context(|| format!("未清理的采集缓存（若存在）：{cache}"))
+    run_tui(&args)
 }
 fn show_history(path: &str) -> Result<()> {
-    archive::browse(vec![std::path::PathBuf::from(path)])
+    let root = std::path::Path::new(path);
+    let sessions = root.join("sessions");
+    archive::browse(vec![if sessions.is_dir() {
+        sessions
+    } else {
+        root.to_owned()
+    }])
 }
-fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
-    let target_label = workspace.target.display().to_string();
-    let mut cache_label = workspace.database.display().to_string();
+fn run_tui(args: &Args) -> Result<()> {
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut config = args.config();
+    let mut capture = Capture::new(args)?;
     let mut editor: Option<ui::ConfigEditor> = None;
-    let mut runtime = Some(Runtime::start_staging(
-        args.source(),
-        cache_label.clone(),
-        config,
-    ));
-    let mut shared = runtime.as_ref().unwrap().shared.clone();
-    let mut workspace = Some(workspace);
-    let mut totals = ui::Totals::default();
     let mut settings = ui::UiState::default();
-    let progress = std::sync::Arc::new(std::sync::Mutex::new(ui::Progress::default()));
-    let mut operation: Option<Operation> = None;
-    let mut notice: Option<String> = None;
+    let mut notice = None;
     let mut session_prompt: Option<ui::SessionPrompt> = None;
-    let mut rate_at = Instant::now();
-    let mut rate_count = 0;
-    let mut rate = 0.0;
-    let completion = loop {
-        if operation
-            .as_ref()
-            .is_some_and(|job| job.handle.as_ref().unwrap().is_finished())
-        {
-            let mut job = operation.take().unwrap();
-            let kind = job.kind.clone();
-            let (returned_runtime, returned_workspace, result) = job
-                .handle
-                .take()
-                .unwrap()
-                .join()
-                .map_err(|_| anyhow::anyhow!("background operation panicked"))?;
-            runtime = Some(returned_runtime);
-            workspace = Some(returned_workspace);
-            match result {
-                Ok(completion) if completion.exit => break completion,
-                Ok(_) => {
-                    if let OperationKind::Reconfigure(next) = kind {
-                        totals.add(&shared.lock().unwrap());
-                        config = next;
-                        runtime = Some(Runtime::start_staging(
-                            args.source(),
-                            cache_label.clone(),
-                            config,
-                        ));
-                        shared = runtime.as_ref().unwrap().shared.clone();
-                        rate_at = Instant::now();
-                        rate_count = 0;
-                        rate = 0.0;
-                        notice = None;
-                    }
-                    if matches!(&kind, OperationKind::Stop) {
-                        session_prompt = Some(ui::SessionPrompt::new(
-                            workspace.as_ref().unwrap().suggested_name()?,
-                        ));
-                    }
-                    if matches!(kind, OperationKind::Rotate { .. }) {
-                        let next_workspace = workspace::CaptureWorkspace::new(&target_label)?;
-                        cache_label = next_workspace.database.display().to_string();
-                        workspace = Some(next_workspace);
-                        rate_at = Instant::now();
-                        rate_count = 0;
-                        rate = 0.0;
-                        runtime = Some(Runtime::start_staging(
-                            args.source(),
-                            workspace.as_ref().unwrap().database.display().to_string(),
-                            config,
-                        ));
-                        shared = runtime.as_ref().unwrap().shared.clone();
-                    }
-                    if matches!(kind, OperationKind::CheckEmpty) {
-                        settings.dialog = Some(0);
-                    }
-                }
-                Err(e) => {
-                    notice = Some(format!("操作失败：{e:#}。可重试保存或选择不保存。"));
-                    if let OperationKind::Reconfigure(next) = kind {
-                        editor = Some(ui::ConfigEditor::new(next));
-                        editor.as_mut().unwrap().error = notice.clone();
-                    } else if let OperationKind::Rotate { name, .. } = kind {
-                        session_prompt = Some(ui::SessionPrompt::new(name));
-                    } else {
-                        settings.dialog = Some(0);
+    loop {
+        if let Some(event) = capture.poll()? {
+            match event {
+                CaptureEvent::Exit => break,
+                CaptureEvent::Prompt(name) => session_prompt = Some(ui::SessionPrompt::new(name)),
+                CaptureEvent::ConfirmExit => settings.dialog = Some(0),
+                CaptureEvent::Failed(kind, message) => {
+                    notice = Some(message);
+                    match kind {
+                        OperationKind::Reconfigure(next) => {
+                            let mut edit = ui::ConfigEditor::new(next);
+                            edit.error = notice.clone();
+                            editor = Some(edit);
+                        }
+                        OperationKind::Rotate { name, .. } => {
+                            let mut prompt = ui::SessionPrompt::new(name);
+                            prompt.error = notice.clone();
+                            session_prompt = Some(prompt);
+                        }
+                        _ => settings.dialog = Some(0),
                     }
                 }
             }
         }
-        let s = shared.lock().unwrap().clone();
-        let mut current = totals.clone();
-        current.add(&s);
-        if rate_at.elapsed() >= Duration::from_secs(1) {
-            rate = s.received.saturating_sub(rate_count) as f64 / rate_at.elapsed().as_secs_f64();
-            rate_count = s.received;
-            rate_at = Instant::now();
-        }
-        let snapshot = progress.lock().unwrap().clone();
+        let s = capture.shared.lock().unwrap().clone();
+        let current = capture.current(&s);
+        let config = capture.config;
+        let snapshot = capture.progress.lock().unwrap().clone();
         let frame_deadline = Instant::now() + Duration::from_millis(100);
         terminal.draw(|f| {
             ui::render(
@@ -160,11 +103,11 @@ fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
                     state: &s,
                     totals: &current,
                     settings: &settings,
-                    rate,
-                    target: &target_label,
+                    rate: capture.rate,
+                    target: &capture.target,
                     remote: false,
-                    cache: &cache_label,
-                    progress: operation.as_ref().map(|_| &snapshot),
+                    cache: &capture.cache,
+                    progress: capture.busy().then_some(&snapshot),
                     notice: notice.as_deref(),
                 },
             );
@@ -181,7 +124,7 @@ fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
         let Event::Key(key) = event::read()? else {
             continue;
         };
-        if key.kind != KeyEventKind::Press || operation.is_some() {
+        if key.kind != KeyEventKind::Press || capture.busy() {
             continue;
         }
         if key.code == event::KeyCode::Char('h')
@@ -190,8 +133,11 @@ fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
             && settings.dialog.is_none()
         {
             archive::browse(vec![
-                std::path::PathBuf::from(&target_label),
-                std::path::PathBuf::from(&cache_label),
+                std::path::PathBuf::from(&capture.target).join("sessions"),
+                std::path::PathBuf::from(&capture.cache)
+                    .parent()
+                    .unwrap()
+                    .to_owned(),
             ])?;
             enable_raw_mode()?;
             execute!(stdout(), EnterAlternateScreen)?;
@@ -202,15 +148,13 @@ fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
             if let Some(choice) = prompt.key(key) {
                 let name = prompt.name.clone();
                 session_prompt = None;
-                operation = Some(begin_operation(
-                    runtime.take().unwrap(),
-                    workspace.take().unwrap(),
-                    OperationKind::Rotate {
+                if choice != ui::SessionChoice::Cancel {
+                    notice = None;
+                    capture.begin(OperationKind::Rotate {
                         save: choice == ui::SessionChoice::Save,
                         name,
-                    },
-                    progress.clone(),
-                ));
+                    });
+                }
             }
             continue;
         }
@@ -237,11 +181,11 @@ fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
                 }
                 ui::Action::None => None,
                 ui::Action::Reset => {
-                    runtime.as_ref().unwrap().reset_metrics();
+                    capture.reset_metrics();
                     None
                 }
                 ui::Action::RequestExit => {
-                    if current.accepted == 0 {
+                    if capture.empty() {
                         Some(OperationKind::CheckEmpty)
                     } else {
                         settings.dialog = Some(0);
@@ -254,26 +198,20 @@ fn run_tui(args: &Args, workspace: workspace::CaptureWorkspace) -> Result<()> {
         };
         if let Some(kind) = kind {
             settings.dialog = None;
-            progress.lock().unwrap().message = "准备处理…".into();
-            operation = Some(begin_operation(
-                runtime.take().unwrap(),
-                workspace.take().unwrap(),
-                kind,
-                progress.clone(),
-            ));
+            notice = None;
+            capture.begin(kind);
         }
-    };
-    totals.add(&shared.lock().unwrap());
+    }
     drop(terminal);
     drop(guard);
-    println!("Capture: sessions={} received={} accepted={} staged={} saved={} missing_packets={} invalid={} dropped={} destination={}",totals.sessions,totals.received,totals.accepted,totals.staged,if completion.saved {totals.staged}else{0},totals.gaps,totals.invalid,totals.dropped,if completion.saved {target_label.as_str()}else{"discarded"});
-    if let Some(warning) = completion.warning {
+    if let Some(warning) = capture.warning {
         eprintln!("{warning}");
     }
-    ensure!(
-        totals.error.is_none(),
-        "{}",
-        totals.error.unwrap_or_default()
-    );
+    let totals = capture.total;
+    println!("Capture: sessions={} received={} accepted={} staged={} saved={} missing_packets={} invalid={} dropped={} destination={}",
+        totals.sessions,totals.received,totals.accepted,totals.staged,capture.saved,totals.gaps,totals.invalid,totals.dropped,if capture.saved>0{&capture.target}else{"discarded"});
+    if let Some(error) = totals.error {
+        anyhow::bail!("{error}")
+    }
     Ok(())
 }

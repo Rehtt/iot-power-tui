@@ -13,6 +13,25 @@ pub struct Measurement {
     pub raw: Vec<u8>,
 }
 
+impl Measurement {
+    /// Conservatively count shared string allocations for every retained sample.
+    pub fn heap_bytes(&self) -> usize {
+        self.raw.capacity()
+            + self.device_id.len()
+            + self.status.len()
+            + 4 * std::mem::size_of::<usize>()
+    }
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            [self.voltage_v, self.current_a, self.power_w, self.energy_wh]
+                .iter()
+                .all(|value| value.is_finite()),
+            "nonfinite input measurement"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Metrics {
     pub latest: Option<Measurement>,

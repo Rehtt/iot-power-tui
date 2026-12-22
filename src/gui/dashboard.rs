@@ -2,7 +2,7 @@
 use std::{
     ops::Range,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -15,12 +15,10 @@ use gpui::{
 
 use super::chart;
 use crate::{
-    operation::{begin_operation, Operation, OperationKind},
+    operation::{Capture, Event, OperationKind},
     recording::{self, Config},
-    runtime::{Runtime, Shared, State},
-    viewmodel::{state_label, validate_session_name, Finish, Progress, StateTone, Totals, UiState},
-    workspace::CaptureWorkspace,
-    Args,
+    runtime::State,
+    viewmodel::{state_label, validate_session_name, Finish, StateTone, Totals, UiState},
 };
 
 const BG: u32 = 0x0f1115;
@@ -43,28 +41,16 @@ enum InputTarget {
 /// Result handed back to the launcher after the window closes.
 pub struct Summary {
     pub totals: Totals,
-    pub saved: bool,
+    pub saved: u64,
     pub warning: Option<String>,
     pub target: String,
     pub error: Option<String>,
 }
 
 pub struct Dashboard {
-    runtime: Option<Runtime>,
-    workspace: Option<CaptureWorkspace>,
-    shared: Arc<Mutex<Shared>>,
-    target: String,
-    cache: String,
-    args: Args,
-    config: Config,
-    totals: Totals,
+    capture: Capture,
     settings: UiState,
-    progress: Arc<Mutex<Progress>>,
-    operation: Option<Operation>,
     notice: Option<String>,
-    rate: f64,
-    rate_at: Instant,
-    rate_count: u64,
     focus: FocusHandle,
     focused_once: bool,
     input: Option<InputTarget>,
@@ -82,18 +68,11 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        runtime: Runtime,
-        workspace: CaptureWorkspace,
-        target: String,
-        cache: String,
-        args: Args,
-        config: Config,
+        capture: Capture,
         summary: Arc<Mutex<Option<Summary>>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let shared = runtime.shared.clone();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
@@ -104,21 +83,9 @@ impl Dashboard {
         })
         .detach();
         Self {
-            runtime: Some(runtime),
-            workspace: Some(workspace),
-            shared,
-            target,
-            cache,
-            args,
-            config,
-            totals: Totals::default(),
+            capture,
             settings: UiState::default(),
-            progress: Arc::new(Mutex::new(Progress::default())),
-            operation: None,
             notice: None,
-            rate: 0.0,
-            rate_at: Instant::now(),
-            rate_count: 0,
             focus: cx.focus_handle(),
             focused_once: false,
             input: None,
@@ -137,106 +104,48 @@ impl Dashboard {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
-        if self
-            .operation
-            .as_ref()
-            .is_some_and(|job| job.handle.as_ref().unwrap().is_finished())
-        {
-            let mut job = self.operation.take().unwrap();
-            let kind = job.kind.clone();
-            match job.handle.take().unwrap().join() {
-                Ok((runtime, workspace, result)) => {
-                    self.runtime = Some(runtime);
-                    self.workspace = Some(workspace);
-                    match result {
-                        Ok(completion) if completion.exit => {
-                            let shared = self.shared.lock().unwrap().clone();
-                            self.totals.add(&shared);
-                            *self.summary.lock().unwrap() = Some(Summary {
-                                totals: self.totals.clone(),
-                                saved: completion.saved,
-                                warning: completion.warning,
-                                target: self.target.clone(),
-                                error: self.totals.error.clone(),
-                            });
-                            cx.quit();
-                            return;
-                        }
-                        Ok(_) => self.apply(kind, cx),
-                        Err(error) => {
-                            self.notice =
-                                Some(format!("操作失败：{error:#}。可重试保存或选择不保存。"));
-                            match kind {
-                                OperationKind::Reconfigure(next) => {
-                                    self.open_editor(next);
-                                    self.config_error = self.notice.clone();
-                                }
-                                OperationKind::Rotate { name, .. } => {
-                                    self.open_prompt(Some(name));
-                                }
-                                _ => self.settings.dialog = Some(0),
-                            }
-                        }
+        match self.capture.poll() {
+            Ok(Some(Event::Exit)) => {
+                *self.summary.lock().unwrap() = Some(Summary {
+                    totals: self.capture.total.clone(),
+                    saved: self.capture.saved,
+                    warning: self.capture.warning.clone(),
+                    target: self.capture.target.clone(),
+                    error: self.capture.total.error.clone(),
+                });
+                cx.quit();
+                return;
+            }
+            Ok(Some(Event::Prompt(name))) => self.open_prompt(Some(name)),
+            Ok(Some(Event::ConfirmExit)) => self.settings.dialog = Some(0),
+            Ok(Some(Event::Failed(kind, message))) => {
+                self.notice = Some(message.clone());
+                match kind {
+                    OperationKind::Reconfigure(next) => {
+                        self.open_editor(next);
+                        self.config_error = Some(message);
                     }
-                }
-                Err(_) => {
-                    self.notice = Some("后台操作线程崩溃".into());
+                    OperationKind::Rotate { name, .. } => {
+                        self.open_prompt(Some(name));
+                        self.prompt_error = Some(message);
+                    }
+                    _ => self.settings.dialog = Some(0),
                 }
             }
-        }
-        let shared = self.shared.lock().unwrap().clone();
-        if self.rate_at.elapsed() >= Duration::from_secs(1) {
-            self.rate = shared.received.saturating_sub(self.rate_count) as f64
-                / self.rate_at.elapsed().as_secs_f64();
-            self.rate_count = shared.received;
-            self.rate_at = Instant::now();
-        }
-        cx.notify();
-    }
-
-    fn apply(&mut self, kind: OperationKind, cx: &mut Context<Self>) {
-        match &kind {
-            OperationKind::Reconfigure(next) => {
-                let shared = self.shared.lock().unwrap().clone();
-                self.totals.add(&shared);
-                self.config = *next;
-                self.restart();
+            Err(e) => {
+                *self.summary.lock().unwrap() = Some(Summary {
+                    totals: self.capture.total.clone(),
+                    saved: self.capture.saved,
+                    warning: self.capture.warning.clone(),
+                    target: self.capture.target.clone(),
+                    error: Some(format!("{e:#}")),
+                });
+                cx.quit();
+                return;
             }
-            OperationKind::Stop => {
-                let name = self
-                    .workspace
-                    .as_ref()
-                    .and_then(|workspace| workspace.suggested_name().ok())
-                    .unwrap_or_else(|| "未命名会话".into());
-                self.open_prompt(Some(name));
-            }
-            OperationKind::Rotate { .. } => match CaptureWorkspace::new(&self.target) {
-                Ok(next) => {
-                    self.cache = next.database.display().to_string();
-                    self.workspace = Some(next);
-                    self.restart();
-                }
-                Err(error) => self.notice = Some(format!("创建暂存目录失败：{error:#}")),
-            },
-            OperationKind::CheckEmpty => self.settings.dialog = Some(0),
-            OperationKind::Finish(_) => {}
+            Ok(None) => {}
         }
         cx.notify();
-    }
-
-    fn restart(&mut self) {
-        self.rate_at = Instant::now();
-        self.rate_count = 0;
-        self.rate = 0.0;
-        let runtime = Runtime::start_staging(self.args.source(), self.cache.clone(), self.config);
-        self.shared = runtime.shared.clone();
-        self.runtime = Some(runtime);
-    }
-
-    fn current_totals(&self) -> Totals {
-        let mut current = self.totals.clone();
-        current.add(&self.shared.lock().unwrap());
-        current
     }
 
     fn begin(&mut self, kind: OperationKind, cx: &mut Context<Self>) {
@@ -245,23 +154,21 @@ impl Dashboard {
         self.prompt_open = false;
         self.input = None;
         self.marked = None;
-        let (Some(runtime), Some(workspace)) = (self.runtime.take(), self.workspace.take()) else {
-            self.notice = Some("采集运行时不可用".into());
-            cx.notify();
-            return;
-        };
-        self.progress.lock().unwrap().message = "准备处理…".into();
-        self.operation = Some(begin_operation(
-            runtime,
-            workspace,
-            kind,
-            self.progress.clone(),
-        ));
+        self.notice = None;
+        self.capture.begin(kind);
         cx.notify();
     }
 
     fn request_exit(&mut self, cx: &mut Context<Self>) {
-        if self.current_totals().accepted == 0 {
+        if self.capture.busy() {
+            return;
+        }
+        self.input = None;
+        self.marked = None;
+        self.editor_open = false;
+        self.prompt_open = false;
+        self.help_open = false;
+        if self.capture.empty() {
             self.begin(OperationKind::CheckEmpty, cx);
         } else {
             self.settings.dialog = Some(0);
@@ -366,12 +273,12 @@ impl Dashboard {
         })();
         match parsed {
             Ok(next) => {
-                let state = self.shared.lock().unwrap().state;
+                let state = self.capture.shared.lock().unwrap().state;
                 self.editor_open = false;
                 self.input = None;
                 self.marked = None;
                 self.config_error = None;
-                if next == self.config && state == State::Capturing {
+                if next == self.capture.config && state == State::Capturing {
                     cx.notify();
                 } else {
                     self.begin(OperationKind::Reconfigure(next), cx);
@@ -387,8 +294,10 @@ impl Dashboard {
     fn cancel(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         match self.input {
             Some(InputTarget::SessionName) => {
-                let name = self.prompt_name.clone();
-                self.begin(OperationKind::Rotate { save: false, name }, cx);
+                self.prompt_open = false;
+                self.input = None;
+                self.marked = None;
+                cx.notify();
             }
             Some(InputTarget::ConfigBuffer) | Some(InputTarget::ConfigRate) => {
                 self.editor_open = false;
@@ -402,7 +311,7 @@ impl Dashboard {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.operation.is_some() {
+        if self.capture.busy() {
             return;
         }
         let key = event.keystroke.key.clone();
@@ -501,14 +410,12 @@ impl Dashboard {
                 cx.notify();
             }
             "r" => {
-                if let Some(runtime) = &self.runtime {
-                    runtime.reset_metrics();
-                }
+                self.capture.reset_metrics();
                 cx.notify();
             }
             "s" => self.begin(OperationKind::Stop, cx),
             "c" => {
-                let config = self.config;
+                let config = self.capture.config;
                 self.open_editor(config);
                 window.focus(&self.focus);
                 cx.notify();
@@ -688,7 +595,7 @@ fn help_panel() -> impl IntoElement {
         .gap_2()
         .child(div().text_xl().child("按键与按钮"))
         .child(div().text_sm().text_color(rgb(DIM)).child(
-            "指标：电压 / 电流 / 功率（1 / 2 / 3）\n时间窗：10 / 30 / 60 秒（[ / ]）\n配置：缓存与记录速率（c）\n停止 / 新会话：暂存当前会话并重新开始（s）\n重置显示：清空图表与统计，不重置会话计数（r）\n全屏：切换窗口全屏（F11）\n退出：保存 / 丢弃对话框（q 或 Ctrl+C）\n对话框：↑ ↓ ← → / Tab 选择，Enter 确认，y 保存，n 丢弃，Esc 取消\n帮助：F1 或 ? 打开 / 关闭，Esc 关闭提示",
+            "指标：电压 / 电流 / 功率（1 / 2 / 3）\n时间窗：10 / 30 / 60 秒（[ / ]）\n配置：缓存与记录速率（c）\n停止 / 新会话：选择保存或丢弃后重新开始（s）\n重置显示：清空图表与统计，不重置会话计数（r）\n全屏：切换窗口全屏（F11）\n退出：保存 / 丢弃对话框（q 或 Ctrl+C）\n对话框：↑ ↓ ← → / Tab 选择，Enter 确认，y 保存，n 丢弃，Esc 取消\n帮助：F1 或 ? 打开 / 关闭，Esc 关闭提示",
         ))
 }
 
@@ -705,10 +612,14 @@ impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focused_once {
             self.focused_once = true;
+            let view = cx.weak_entity();
+            window.on_window_should_close(cx, move |_, cx| {
+                view.update(cx, |this, cx| this.request_exit(cx)).is_err()
+            });
             window.focus(&self.focus);
         }
-        let shared = self.shared.lock().unwrap().clone();
-        let totals = self.current_totals();
+        let shared = self.capture.shared.lock().unwrap().clone();
+        let totals = self.capture.current(&shared);
         let (label, tone) = state_label(shared.state);
         let badge = tone_color(tone);
         let metrics = shared.metrics.clone();
@@ -716,17 +627,17 @@ impl Render for Dashboard {
         let metric = self.settings.metric;
         let window_select = self.settings.window;
         let seconds = self.settings.seconds();
-        let latest = metrics.latest.clone();
+        let latest = &metrics.latest;
         let notice = self.notice.clone().or_else(|| totals.error.clone());
-        let progress = self.progress.lock().unwrap().clone();
-        let busy = self.operation.is_some();
+        let progress = self.capture.progress.lock().unwrap().clone();
+        let busy = self.capture.busy();
         let device = shared
             .device
             .clone()
             .unwrap_or_else(|| "等待设备".to_string());
-        let rate = self.rate;
-        let target = self.target.clone();
-        let cache = self.cache.clone();
+        let rate = self.capture.rate;
+        let target = self.capture.target.clone();
+        let cache = self.capture.cache.clone();
         let footer = format!(
             "本次 {} 会话  接受 {}  已暂存 {}  丢包 {}  无效 {}  丢样 {}    记录 {} Hz · 时长 {}:{:02} · 缓存 {:.2}/{:.2} MB ×2 · 待写 {} 条 · 累计写入 {:.2} MB",
             totals.sessions,
@@ -884,7 +795,7 @@ impl Render for Dashboard {
                             .gap_2()
                             .child(chip("chip-config", "配置 (c)", false, cx.listener(
                                 |this, _, window, cx| {
-                                    let config = this.config;
+                                    let config = this.capture.config;
                                     this.open_editor(config);
                                     window.focus(&this.focus);
                                     cx.notify();
@@ -892,16 +803,14 @@ impl Render for Dashboard {
                             )))
                             .child(chip("chip-stop", "停止 / 新会话 (s)", false, cx.listener(
                                 |this, _, _, cx| {
-                                    if this.operation.is_none() {
+                                    if !this.capture.busy() {
                                         this.begin(OperationKind::Stop, cx);
                                     }
                                 },
                             )))
                             .child(chip("chip-reset", "重置显示 (r)", false, cx.listener(
                                 |this, _, _, cx| {
-                                    if let Some(runtime) = &this.runtime {
-                                        runtime.reset_metrics();
-                                    }
+                                    this.capture.reset_metrics();
                                     cx.notify();
                                 },
                             )))
@@ -1004,7 +913,7 @@ impl Render for Dashboard {
                         div()
                             .text_sm()
                             .text_color(rgb(if notice.is_some() { FAULT } else { DIM }))
-                            .child(match notice {
+                            .child(match notice.clone() {
                                 Some(notice) => notice,
                                 None => format!("目标：{target}    缓存：{cache}"),
                             }),
@@ -1019,12 +928,13 @@ impl Render for Dashboard {
                         .gap_3()
                         .child(div().text_xl().child("退出 · 数据保存"))
                         .child(div().text_sm().text_color(rgb(DIM)).child(format!(
-                            "是否保存本次启动期间的数据？\n{} 个会话，{} 个已接受样本，{} 条已暂存记录\n目标：{}",
+                            "是否保存尚未处理的数据？\n{} 个会话，{} 个已接受样本，{} 条已暂存记录\n目标：{}",
                             dialog_totals.sessions,
                             dialog_totals.accepted,
                             dialog_totals.staged,
                             dialog_target
                         )))
+                        .when_some(notice, |row, text|row.child(div().text_sm().text_color(rgb(FAULT)).child(text)))
                         .child(choice_row(choice))
                         .child(
                             div()
@@ -1057,7 +967,7 @@ impl Render for Dashboard {
                         .gap_2()
                         .child(div().text_xl().child("处理中"))
                         .child(div().text_sm().text_color(rgb(DIM)).child(format!(
-                            "{}\n{} / {} 记录\n请等待操作完成…",
+                            "{}\n{} / {} 会话\n请等待操作完成…",
                             progress.message, progress.done, progress.total
                         ))),
                 ))
@@ -1103,7 +1013,7 @@ impl Render for Dashboard {
                         .gap_3()
                         .child(div().text_xl().child("会话切换"))
                         .child(div().text_sm().text_color(rgb(DIM)).child(
-                            "保存旧会话并创建新会话？输入名称后按 Enter 保存，Esc 直接丢弃。",
+                            "保存旧会话并创建新会话？输入名称后按 Enter 保存，Esc 取消并保持停止。",
                         ))
                         .child(name_row)
                         .when(prompt_error.is_some(), |this| {
@@ -1123,8 +1033,16 @@ impl Render for Dashboard {
                                 )))
                                 .child(button(
                                     "prompt-discard",
-                                    "丢弃旧数据 (Esc)",
-                                    cx.listener(|this, _, window, cx| this.cancel(window, cx)),
+                                    "丢弃并新建",
+                                    cx.listener(|this, _, _, cx| {
+                                        let name=this.prompt_name.clone();
+                                        this.begin(OperationKind::Rotate{save:false,name},cx);
+                                    }),
+                                ))
+                                .child(button(
+                                    "prompt-cancel",
+                                    "取消 (Esc)",
+                                    cx.listener(|this, _, window, cx|this.cancel(window,cx)),
                                 )),
                         ),
                 ))

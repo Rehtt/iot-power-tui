@@ -5,16 +5,17 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use chrono::Utc;
-use rusb::{Device, DeviceHandle, GlobalContext};
+use rusb::{Context as UsbContext, Device, DeviceHandle, UsbContext as _};
 use std::time::{Duration, Instant};
 
 const VID: u16 = 0x1209;
 const PID: u16 = 0x7301;
 const TIMEOUT: Duration = Duration::from_millis(250);
 
-pub fn devices() -> Result<Vec<Device<GlobalContext>>> {
+pub fn devices() -> Result<Vec<Device<UsbContext>>> {
     let mut matching = Vec::new();
-    for device in rusb::devices().context("enumerate USB devices")?.iter() {
+    let context = UsbContext::new().context("initialize USB context")?;
+    for device in context.devices().context("enumerate USB devices")?.iter() {
         let d = device.device_descriptor()?;
         if d.vendor_id() == VID && d.product_id() == PID {
             matching.push(device);
@@ -43,7 +44,7 @@ pub fn list_devices() -> Result<()> {
     }
     Ok(())
 }
-struct Claimed(DeviceHandle<GlobalContext>);
+struct Claimed(DeviceHandle<UsbContext>);
 impl Drop for Claimed {
     fn drop(&mut self) {
         let _ = self.0.release_interface(0);
@@ -145,9 +146,9 @@ fn capture(
                     last_sample = Instant::now();
                 }
             } else if let Some(decoder) = decoder.as_mut() {
-                let batch = decoder.decode(frame, received)?;
+                let batch = decoder.decode_usb(frame, received)?;
                 let invalid = batch.invalid;
-                sink.batch(batch)?;
+                sink.usb(batch)?;
                 last_sample = Instant::now();
                 if invalid > 0 {
                     bail!("CC packet contained {invalid} invalid samples; raw packet retained");
@@ -202,6 +203,7 @@ mod tests {
             tx,
             cancel: Arc::new(AtomicBool::new(false)),
             shared: Arc::new(Mutex::new(Shared::default())),
+            capacity: Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         };
         let mut fake = Fake {
             data: VecDeque::new(),
@@ -226,6 +228,7 @@ mod tests {
             tx,
             cancel: Arc::new(AtomicBool::new(false)),
             shared: Arc::new(Mutex::new(Shared::default())),
+            capacity: Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         };
         let mut fake = Fake {
             data: VecDeque::from(vec![packet(0), status(), packet(1)]),
@@ -242,7 +245,7 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("disconnect"));
         assert!(matches!(rx.try_recv().unwrap(), Message::Ready(_)));
-        assert!(matches!(rx.try_recv().unwrap(), Message::Batch(_)));
+        assert!(matches!(rx.try_recv().unwrap(), Message::Usb(_)));
         assert_eq!(sink.shared.lock().unwrap().accepted, 800);
     }
     #[test]
@@ -252,6 +255,7 @@ mod tests {
             tx,
             cancel: Arc::new(AtomicBool::new(false)),
             shared: Arc::new(Mutex::new(Shared::default())),
+            capacity: Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         };
         let mut raw = packet(1);
         raw[8..10].copy_from_slice(&[0, 0]);
@@ -270,12 +274,12 @@ mod tests {
         .unwrap_err();
         assert!(e.to_string().contains("invalid samples"));
         assert!(matches!(rx.try_recv().unwrap(), Message::Ready(_)));
-        let Message::Batch(batch) = rx.try_recv().unwrap() else {
+        let Message::Usb(batch) = rx.try_recv().unwrap() else {
             panic!("expected raw sample packet")
         };
         assert_eq!(batch.frame, raw);
         assert_eq!(batch.samples.len(), 799);
-        assert_eq!(batch.samples[0].0, 1);
+        assert_eq!(batch.samples[0].index, 1);
     }
     #[test]
     fn cancellation_sends_no_query_and_idle_stream_faults() {
@@ -284,6 +288,7 @@ mod tests {
             tx,
             cancel: Arc::new(AtomicBool::new(true)),
             shared: Arc::new(Mutex::new(Shared::default())),
+            capacity: Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         };
         let mut fake = Fake {
             data: VecDeque::from(vec![status()]),

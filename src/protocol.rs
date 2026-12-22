@@ -1,10 +1,13 @@
 //! CC framing and calibration. No device control commands are implemented here.
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::{domain::Measurement, source::Batch};
+use crate::{
+    domain::Measurement,
+    source::{Batch, UsbBatch, UsbSample},
+};
 
 pub const SAMPLES: usize = 800;
 pub const SAMPLE_FRAME_LEN: usize = 3212;
@@ -93,7 +96,7 @@ impl Calibration {
         }
         Ok(Self(values))
     }
-    fn convert(&self, voltage: u16, current: u16) -> Result<(f64, f64)> {
+    pub fn convert(&self, voltage: u16, current: u16) -> Result<(f64, f64)> {
         let range = (current >> 14) as usize;
         ensure!((1..=3).contains(&range), "invalid CC current range {range}");
         let v = voltage as f64 * self.0[0] * 100.0 + self.0[1];
@@ -123,6 +126,108 @@ fn validate(frame: &[u8], length: usize, kind: u8) -> Result<()> {
     Ok(())
 }
 
+/// Versioned information needed to reproduce a USB frame without earlier packets.
+#[derive(Clone, Debug)]
+pub struct UsbFrameInfo {
+    pub decode_version: u32,
+    pub first_timestamp: DateTime<Utc>,
+    pub energy_before_wh: f64,
+    pub energy_after_wh: f64,
+    pub sample_count: u32,
+    pub mean: [f64; 3],
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+fn decode_samples(
+    calibration: &Calibration,
+    frame: &[u8],
+    first_timestamp: DateTime<Utc>,
+    energy_before_wh: f64,
+) -> Result<(Vec<UsbSample>, UsbFrameInfo)> {
+    validate(frame, SAMPLE_FRAME_LEN, 1)?;
+    first_timestamp
+        .checked_add_signed(TimeDelta::microseconds((SAMPLES as i64 - 1) * SAMPLE_US))
+        .context("CC sample timestamp out of range")?;
+    let mut samples = Vec::with_capacity(SAMPLES);
+    let mut info = UsbFrameInfo {
+        decode_version: 1,
+        first_timestamp,
+        energy_before_wh,
+        energy_after_wh: energy_before_wh,
+        sample_count: 0,
+        mean: [0.0; 3],
+        min: [f64::INFINITY; 3],
+        max: [f64::NEG_INFINITY; 3],
+    };
+    for index in 0..SAMPLES {
+        let offset = 6 + index * 4;
+        let v = u16::from_le_bytes([frame[offset], frame[offset + 1]]);
+        let a = u16::from_le_bytes([frame[offset + 2], frame[offset + 3]]);
+        let Ok((voltage_v, current_a)) = calibration.convert(v, a) else {
+            continue;
+        };
+        let power_w = voltage_v * current_a;
+        info.energy_after_wh += power_w * 0.0001 / 3600.0;
+        info.sample_count += 1;
+        for (i, value) in [voltage_v, current_a, power_w].into_iter().enumerate() {
+            info.mean[i] += (value - info.mean[i]) / f64::from(info.sample_count);
+            info.min[i] = info.min[i].min(value);
+            info.max[i] = info.max[i].max(value);
+        }
+        samples.push(UsbSample {
+            index: index as u32,
+            voltage_v,
+            current_a,
+            energy_wh: info.energy_after_wh,
+        });
+    }
+    // SQLite stores finite summaries even when the packet has no valid samples.
+    if info.sample_count == 0 {
+        info.min = [0.0; 3];
+        info.max = [0.0; 3];
+    }
+    Ok((samples, info))
+}
+
+/// Reconstruct an independently stored USB frame with the capture decoder.
+pub fn decode_frame(
+    calibration: &Calibration,
+    device: Arc<str>,
+    frame: &[u8],
+    info: &UsbFrameInfo,
+) -> Result<Vec<(u32, Measurement)>> {
+    ensure!(
+        info.decode_version == 1,
+        "unsupported CC decode version {}",
+        info.decode_version
+    );
+    let (samples, decoded) = decode_samples(
+        calibration,
+        frame,
+        info.first_timestamp,
+        info.energy_before_wh,
+    )?;
+    ensure!(
+        decoded.sample_count == info.sample_count,
+        "CC frame sample count mismatch"
+    );
+    let status: Arc<str> = "estimated_timestamp".into();
+    Ok(samples
+        .into_iter()
+        .map(|sample| {
+            (
+                sample.index,
+                sample.measurement(
+                    info.first_timestamp,
+                    Arc::clone(&device),
+                    Arc::clone(&status),
+                ),
+            )
+        })
+        .collect())
+}
+
 pub struct Decoder {
     calibration: Calibration,
     device: Arc<str>,
@@ -145,6 +250,9 @@ impl Decoder {
         }
     }
     pub fn decode(&mut self, frame: Vec<u8>, received: DateTime<Utc>) -> Result<Batch> {
+        Ok(self.decode_usb(frame, received)?.into_batch())
+    }
+    pub fn decode_usb(&mut self, frame: Vec<u8>, received: DateTime<Utc>) -> Result<UsbBatch> {
         validate(&frame, SAMPLE_FRAME_LEN, 1)?;
         let id = u32::from_le_bytes(frame[3206..3210].try_into()?);
         let delta = self.previous.map(|p| id.wrapping_sub(p)).unwrap_or(1);
@@ -163,42 +271,29 @@ impl Decoder {
         let anchor = *self
             .anchor
             .get_or_insert(received - TimeDelta::microseconds((SAMPLES as i64 - 1) * SAMPLE_US));
-        let mut samples = Vec::with_capacity(SAMPLES);
-        let mut invalid = 0;
-        for index in 0..SAMPLES {
-            let offset = 6 + index * 4;
-            let v = u16::from_le_bytes(frame[offset..offset + 2].try_into()?);
-            let a = u16::from_le_bytes(frame[offset + 2..offset + 4].try_into()?);
-            match self.calibration.convert(v, a) {
-                Ok((voltage_v, current_a)) => {
-                    let power_w = voltage_v * current_a;
-                    self.energy_wh += power_w * 0.0001 / 3600.0;
-                    let elapsed =
-                        (self.packet_offset * SAMPLES as u64 + index as u64) as i64 * SAMPLE_US;
-                    samples.push((
-                        index as u32,
-                        Measurement {
-                            timestamp: anchor + TimeDelta::microseconds(elapsed),
-                            device_id: Arc::clone(&self.device),
-                            voltage_v,
-                            current_a,
-                            power_w,
-                            energy_wh: self.energy_wh,
-                            status: Arc::clone(&self.status),
-                            raw: Vec::new(),
-                        },
-                    ));
-                }
-                Err(_) => invalid += 1,
-            }
-        }
-        Ok(Batch {
+        let elapsed = self
+            .packet_offset
+            .checked_mul(SAMPLES as u64)
+            .and_then(|n| n.checked_mul(SAMPLE_US as u64))
+            .and_then(|n| i64::try_from(n).ok())
+            .context("CC sample timestamp overflow")?;
+        let first_timestamp = anchor
+            .checked_add_signed(TimeDelta::microseconds(elapsed))
+            .context("CC sample timestamp out of range")?;
+        let (samples, usb) =
+            decode_samples(&self.calibration, &frame, first_timestamp, self.energy_wh)?;
+        self.energy_wh = usb.energy_after_wh;
+        let invalid = SAMPLES as u64 - u64::from(usb.sample_count);
+        Ok(UsbBatch {
             frame,
-            packet_id: Some(id),
+            packet_id: id,
             received,
             samples,
             gaps,
             invalid,
+            device_id: Arc::clone(&self.device),
+            status: Arc::clone(&self.status),
+            usb,
         })
     }
 }
@@ -424,5 +519,76 @@ pub mod tests {
         let (a, b) = (&batch.samples[0].1, &batch.samples[1].1);
         assert!(Arc::ptr_eq(&a.device_id, &b.device_id));
         assert!(Arc::ptr_eq(&a.status, &b.status));
+    }
+    #[test]
+    fn independent_frame_decode_preserves_timestamps_energy_and_invalid_indices() {
+        let calibration = Calibration::parse(&status()).unwrap();
+        let mut decoder = Decoder::new(calibration.clone(), "synthetic".into());
+        let now = Utc::now();
+        for id in [u32::MAX, 0, 3] {
+            let mut raw = packet(id);
+            if id == 3 {
+                raw[8..10].copy_from_slice(&0_u16.to_le_bytes());
+            }
+            let batch = decoder.decode(raw, now).unwrap();
+            let metadata = batch.usb.as_ref().unwrap();
+            let reconstructed =
+                decode_frame(&calibration, "synthetic".into(), &batch.frame, metadata).unwrap();
+            assert_eq!(reconstructed.len(), batch.samples.len());
+            for ((index, measurement), (other_index, other)) in
+                batch.samples.iter().zip(reconstructed)
+            {
+                assert_eq!(*index, other_index);
+                assert_eq!(
+                    serde_json::to_value(measurement).unwrap(),
+                    serde_json::to_value(other).unwrap()
+                );
+            }
+            assert_eq!(
+                metadata.energy_after_wh,
+                batch.samples.last().unwrap().1.energy_wh
+            );
+            assert_eq!(metadata.max[2], batch.samples[0].1.power_w);
+        }
+    }
+    #[test]
+    fn compact_usb_samples_have_no_metadata_allocations_and_match_expanded_decode() {
+        assert!(!std::mem::needs_drop::<UsbSample>());
+        assert!(std::mem::size_of::<UsbSample>() <= 32);
+        assert!(std::mem::size_of::<UsbSample>() < std::mem::size_of::<(u32, Measurement)>());
+        let calibration = Calibration::parse(&status()).unwrap();
+        let mut compact_decoder = Decoder::new(calibration.clone(), "synthetic".into());
+        let mut expanded_decoder = Decoder::new(calibration, "synthetic".into());
+        let received = Utc::now();
+        for id in [u32::MAX, 0, 3] {
+            let mut frame = packet(id);
+            frame[6 + 77 * 4..8 + 77 * 4].copy_from_slice(&5000_u16.to_le_bytes());
+            frame[8 + 200 * 4..10 + 200 * 4].copy_from_slice(&0x4000_u16.to_le_bytes());
+            if id == 3 {
+                frame[8..10].copy_from_slice(&0_u16.to_le_bytes());
+            }
+            let compact = compact_decoder.decode_usb(frame.clone(), received).unwrap();
+            let expanded = expanded_decoder.decode(frame, received).unwrap();
+            assert_eq!(Arc::strong_count(&compact.device_id), 2);
+            assert_eq!(Arc::strong_count(&compact.status), 2);
+            assert_eq!(compact.gaps, expanded.gaps);
+            assert_eq!(compact.invalid, expanded.invalid);
+            assert_eq!(compact.samples.len(), expanded.samples.len());
+            assert_eq!(compact.usb.mean, expanded.usb.as_ref().unwrap().mean);
+            for (sample, (index, measurement)) in compact.samples.iter().zip(&expanded.samples) {
+                assert_eq!(sample.index, *index);
+                let restored = sample.measurement(
+                    compact.usb.first_timestamp,
+                    Arc::clone(&compact.device_id),
+                    Arc::clone(&compact.status),
+                );
+                assert_eq!(
+                    serde_json::to_value(restored).unwrap(),
+                    serde_json::to_value(measurement).unwrap()
+                );
+            }
+            assert_eq!(Arc::strong_count(&compact.device_id), 2);
+            assert_eq!(Arc::strong_count(&compact.status), 2);
+        }
     }
 }

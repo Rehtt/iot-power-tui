@@ -1,7 +1,6 @@
 //! Read-only, bounded history queries shared by local and remote viewers.
 use anyhow::{ensure, Context, Result};
 use ratatui::symbols::Marker;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -60,56 +59,30 @@ pub struct Statistics {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Response {
-    pub session_id: i64,
     pub from: Option<String>,
     pub to: Option<String>,
     pub points: Vec<Point>,
     #[serde(default)]
     pub statistics: Statistics,
 }
-fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
-    Ok(conn
-        .prepare(&format!("PRAGMA table_info({table})"))?
-        .query_map([], |r| r.get(1))?
-        .collect::<rusqlite::Result<_>>()?)
-}
 pub fn read(path: &Path, id: i64, query: &Query, cancel: &AtomicBool) -> Result<Response> {
     query.validate()?;
-    let conn = crate::network::read_database(path)?;
+    ensure!(id == 1, "session not found");
+    ensure!(!cancel.load(Ordering::Relaxed), "history query cancelled");
+    let conn = crate::storage::read_connection(path)?;
     conn.execute_batch("BEGIN")?;
-    ensure!(
-        conn.query_row("SELECT count(*) FROM sessions WHERE id=?1", [id], |r| r
-            .get::<_, i64>(0))?
-            == 1,
-        "session not found"
-    );
-    let names = columns(&conn, "measurements")?;
-    let field = |name: &str, fallback: &str| {
-        if names.iter().any(|s| s == name) {
-            format!("coalesce({name},{fallback})")
-        } else {
-            fallback.to_string()
-        }
-    };
-    let sql = format!("SELECT ts,voltage_v,current_a,power_w,{},{},{},{},{},{},{},{} FROM measurements WHERE session_id=?1 ORDER BY id", field("source_count","1"),field("end_ts","ts"),field("voltage_min","voltage_v"),field("current_min","current_a"),field("power_min","power_w"),field("voltage_max","voltage_v"),field("current_max","current_a"),field("power_max","power_w"));
-    // Parse timestamps instead of comparing RFC3339 text (offsets and precision vary).
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([id])?;
-    let (mut first, mut last) = (None::<i64>, None::<i64>);
-    while let Some(row) = rows.next()? {
-        ensure!(!cancel.load(Ordering::Relaxed), "history query cancelled");
-        let t = time(&row.get::<_, String>(0)?)?;
-        let end = time(&row.get::<_, String>(5)?)?;
-        first = Some(first.map_or(t, |v| v.min(t)));
-        last = Some(last.map_or(end, |v| v.max(end)));
-    }
-    drop(rows);
-    let (Some(start), Some(end)) = (first, last) else {
+    let (first, last): (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT first_us,last_us FROM sessions WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("session not found")?;
+    let (Some(first), Some(last)) = (first, last) else {
         return Ok(Response {
-            session_id: id,
             from: None,
             to: None,
-            points: vec![],
+            points: Vec::new(),
             statistics: Statistics::default(),
         });
     };
@@ -118,69 +91,12 @@ pub fn read(path: &Path, id: i64, query: &Query, cancel: &AtomicBool) -> Result<
         .as_deref()
         .map(time)
         .transpose()?
-        .unwrap_or(start);
-    let end = query.to.as_deref().map(time).transpose()?.unwrap_or(end);
-    let span = end.saturating_sub(start).max(1);
+        .unwrap_or(first);
+    let end = query.to.as_deref().map(time).transpose()?.unwrap_or(last);
+    let span = end as i128 - start as i128;
     let capacity = query.points.unwrap_or(600);
     let mut buckets = BTreeMap::<usize, Point>::new();
-    let mut rows = stmt.query([id])?;
     let mut previous = None::<i64>;
-    while let Some(row) = rows.next()? {
-        ensure!(!cancel.load(Ordering::Relaxed), "history query cancelled");
-        let ts: String = row.get(0)?;
-        let t = time(&ts)?;
-        let until = time(&row.get::<_, String>(5)?)?;
-        let count = row.get::<_, u64>(4)?.max(1);
-        let gap = previous.is_some_and(|p| t < p || t.saturating_sub(p) > 100_000);
-        previous = Some(until);
-        if t < start || t > end {
-            continue;
-        }
-        let index = (((t - start) as i128 * capacity as i128 / (span as i128 + 1)) as usize)
-            .min(capacity - 1);
-        let values = [row.get::<_, f64>(1)?, row.get(2)?, row.get(3)?];
-        let min = [row.get::<_, f64>(6)?, row.get(7)?, row.get(8)?];
-        let max = [row.get::<_, f64>(9)?, row.get(10)?, row.get(11)?];
-        ensure!(
-            values
-                .iter()
-                .chain(min.iter())
-                .chain(max.iter())
-                .all(|x| x.is_finite()),
-            "invalid historical measurement"
-        );
-        if let Some(p) = buckets.get_mut(&index) {
-            let total = p.samples + count;
-            let old = [p.voltage_v, p.current_a, p.power_w];
-            let means: [f64; 3] = std::array::from_fn(|i| {
-                old[i] + (values[i] - old[i]) * count as f64 / total as f64
-            });
-            p.voltage_v = means[0];
-            p.current_a = means[1];
-            p.power_w = means[2];
-            p.samples = total;
-            for i in 0..3 {
-                p.min[i] = p.min[i].min(min[i]);
-                p.max[i] = p.max[i].max(max[i]);
-            }
-            p.break_before |= gap;
-        } else {
-            buckets.insert(
-                index,
-                Point {
-                    ts,
-                    voltage_v: values[0],
-                    current_a: values[1],
-                    power_w: values[2],
-                    samples: count,
-                    min,
-                    max,
-                    break_before: gap,
-                },
-            );
-        }
-    }
-    let points: Vec<Point> = buckets.into_values().collect();
     let mut stats = Statistics {
         duration_secs: end.saturating_sub(start) as f64 / 1e6,
         maximum_voltage_v: f64::NEG_INFINITY,
@@ -188,48 +104,84 @@ pub fn read(path: &Path, id: i64, query: &Query, cancel: &AtomicBool) -> Result<
         maximum_power_w: f64::NEG_INFINITY,
         ..Statistics::default()
     };
-    for p in &points {
-        stats.samples += p.samples;
-        stats.average_voltage_v += p.voltage_v * p.samples as f64;
-        stats.average_current_a += p.current_a * p.samples as f64;
-        stats.average_power_w += p.power_w * p.samples as f64;
-        stats.maximum_voltage_v = stats.maximum_voltage_v.max(p.max[0]);
-        stats.maximum_current_a = stats.maximum_current_a.max(p.max[1]);
-        stats.maximum_power_w = stats.maximum_power_w.max(p.max[2]);
-    }
+    crate::storage::visit_history(
+        &conn,
+        crate::storage::HistoryRange {
+            start,
+            end,
+            points: capacity,
+        },
+        cancel,
+        |record| {
+            let index = (((record.start_us as i128 - start as i128) * capacity as i128
+                / (span + 1).max(1)) as usize)
+                .min(capacity - 1);
+            let gap = record.break_before
+                || previous.is_some_and(|value| {
+                    record.start_us < value || record.start_us.saturating_sub(value) > 100_000
+                });
+            previous = Some(record.end_us);
+            let m = record.measurement;
+            let values = [m.voltage_v, m.current_a, m.power_w];
+            let count = record.samples;
+            stats.samples += count;
+            stats.average_voltage_v += values[0] * count as f64;
+            stats.average_current_a += values[1] * count as f64;
+            stats.average_power_w += values[2] * count as f64;
+            stats.maximum_voltage_v = stats.maximum_voltage_v.max(record.max[0]);
+            stats.maximum_current_a = stats.maximum_current_a.max(record.max[1]);
+            stats.maximum_power_w = stats.maximum_power_w.max(record.max[2]);
+            stats.energy_wh += m.energy_wh - record.energy_before_wh;
+            if let Some(point) = buckets.get_mut(&index) {
+                let total = point.samples + count;
+                point.voltage_v += (values[0] - point.voltage_v) * count as f64 / total as f64;
+                point.current_a += (values[1] - point.current_a) * count as f64 / total as f64;
+                point.power_w += (values[2] - point.power_w) * count as f64 / total as f64;
+                point.samples = total;
+                for i in 0..3 {
+                    point.min[i] = point.min[i].min(record.min[i]);
+                    point.max[i] = point.max[i].max(record.max[i]);
+                }
+                point.break_before |= gap;
+            } else {
+                buckets.insert(
+                    index,
+                    Point {
+                        ts: m
+                            .timestamp
+                            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                        voltage_v: values[0],
+                        current_a: values[1],
+                        power_w: values[2],
+                        samples: count,
+                        min: record.min,
+                        max: record.max,
+                        break_before: gap,
+                    },
+                );
+            }
+            Ok(())
+        },
+    )?;
     if stats.samples > 0 {
-        let n = stats.samples as f64;
-        stats.average_voltage_v /= n;
-        stats.average_current_a /= n;
-        stats.average_power_w /= n;
-    }
-    if stats.samples == 0 {
+        let count = stats.samples as f64;
+        stats.average_voltage_v /= count;
+        stats.average_current_a /= count;
+        stats.average_power_w /= count;
+    } else {
         stats.maximum_voltage_v = 0.0;
         stats.maximum_current_a = 0.0;
         stats.maximum_power_w = 0.0;
     }
-    let energy_field = if names.iter().any(|s| s == "energy_wh") {
-        "energy_wh"
-    } else {
-        "0"
-    };
-    let start_text = chrono::DateTime::from_timestamp_micros(start)
-        .unwrap()
-        .to_rfc3339();
-    let end_text = chrono::DateTime::from_timestamp_micros(end)
-        .unwrap()
-        .to_rfc3339();
-    stats.energy_wh = conn.query_row(&format!("SELECT coalesce((SELECT {energy_field} FROM measurements WHERE session_id=?1 AND ts<=?3 ORDER BY id DESC LIMIT 1) - (SELECT {energy_field} FROM measurements WHERE session_id=?1 AND ts>=?2 ORDER BY id LIMIT 1),0)"), rusqlite::params![id, start_text, end_text], |r| r.get::<_, f64>(0)).unwrap_or(0.0_f64).max(0.0);
-    let stamp = |us| {
-        chrono::DateTime::from_timestamp_micros(us)
-            .unwrap()
-            .to_rfc3339()
+    let stamp = |value| {
+        chrono::DateTime::from_timestamp_micros(value)
+            .context("historical time is out of range")
+            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
     };
     Ok(Response {
-        session_id: id,
-        from: Some(stamp(start)),
-        to: Some(stamp(end)),
-        points,
+        from: Some(stamp(start)?),
+        to: Some(stamp(end)?),
+        points: buckets.into_values().collect(),
         statistics: stats,
     })
 }
@@ -306,8 +258,7 @@ pub fn render(f: &mut ratatui::Frame<'_>, response: &Response, metric: usize) {
     f.render_widget(
         Chart::new(sets)
             .block(Block::default().borders(Borders::ALL).title(format!(
-                "历史会话 #{} · {} · {} 桶",
-                response.session_id,
+                "历史会话 · {} · {} 桶",
                 unit,
                 response.points.len()
             )))
@@ -336,40 +287,26 @@ pub fn browse(paths: Vec<std::path::PathBuf>) -> Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let mut rows = Vec::new();
     let mut notice = String::new();
-    for path in paths {
-        let result = (|| -> Result<()> {
-            let conn = crate::network::read_database(&path)?;
-            let cols = columns(&conn, "sessions")?;
-            let name = if cols.iter().any(|c| c == "name") {
-                "name"
-            } else {
-                "''"
-            };
-            let mut stmt = conn.prepare(&format!("SELECT id,{name},started_at,ended_at,(SELECT count(*) FROM measurements WHERE session_id=sessions.id) FROM sessions ORDER BY id DESC LIMIT 1000"))?;
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, u64>(4)?,
-                ))
-            })? {
-                let (id, name, start, end, count) = row?;
-                let label = if name.is_empty() {
-                    crate::storage::time_range_name(
-                        &start,
-                        end.as_deref().unwrap_or("采集中，仅已落盘数据"),
-                    )
-                } else {
-                    name
-                };
-                rows.push((path.clone(), id, label, count));
+    for root in paths {
+        let files = crate::workspace::list_files(&root)?;
+        for path in files {
+            match crate::storage::session_metadata(&path) {
+                Ok(metadata) => {
+                    let label = if metadata.name.is_empty() {
+                        crate::storage::time_range_name(
+                            &metadata.started_at,
+                            metadata
+                                .ended_at
+                                .as_deref()
+                                .unwrap_or("采集中，仅已落盘数据"),
+                        )
+                    } else {
+                        metadata.name
+                    };
+                    rows.push((path, 1_i64, label, metadata.saved));
+                }
+                Err(error) => notice = format!("{}: {error:#}", path.display()),
             }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            notice = format!("{}: {e:#}", path.display());
         }
     }
     let mut selection = 0usize;
@@ -400,8 +337,8 @@ pub fn browse(paths: Vec<std::path::PathBuf>) -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("删除线程失败"))?;
             match result {
                 Ok(()) => {
-                    if let Some((_, id, _, _)) = target {
-                        rows.retain(|row| row.1 != id);
+                    if let Some((path, _, _, _)) = target {
+                        rows.retain(|row| row.0 != path);
                         selection = selection.min(rows.len().saturating_sub(1));
                     }
                     delete_prompt = None;
@@ -423,14 +360,14 @@ pub fn browse(paths: Vec<std::path::PathBuf>) -> Result<()> {
             } else {
                 let visible = f.area().height.saturating_sub(5) as usize;
                 let offset = selection.saturating_sub(visible.saturating_sub(1));
-                let mut text = format!("↑/↓ 选择 Enter 查看 d 删除 Esc 返回 · {}\n", notice);
-                for (index, (path, id, label, count)) in
+                let mut text = format!("↑/↓ 选择 Enter 查看 Delete 删除 Esc 返回 · {}\n", notice);
+                for (index, (path, _, label, count)) in
                     rows.iter().enumerate().skip(offset).take(visible)
                 {
                     text.push_str(&format!(
                         "{} #{} {} · {} 条记录 [{}]\n",
                         if index == selection { ">" } else { " " },
-                        id,
+                        path.file_stem().unwrap_or_default().to_string_lossy(),
                         label,
                         count,
                         path.display()
@@ -442,8 +379,13 @@ pub fn browse(paths: Vec<std::path::PathBuf>) -> Result<()> {
                     f.area(),
                 );
             }
-            if let (Some(prompt), Some((_, id, name, count))) = (&delete_prompt, &delete_target) {
-                prompt.render(f, *id, name, *count);
+            if let (Some(prompt), Some((path, _, name, count))) = (&delete_prompt, &delete_target) {
+                prompt.render(
+                    f,
+                    path.file_stem().unwrap_or_default().to_string_lossy(),
+                    name,
+                    *count,
+                );
             }
         })?;
         if !event::poll(std::time::Duration::from_millis(100))? {
@@ -476,16 +418,11 @@ pub fn browse(paths: Vec<std::path::PathBuf>) -> Result<()> {
                     crate::ui::DeleteChoice::Confirm => {
                         if let Some((path, id, _, _)) = delete_target.clone() {
                             prompt.busy = true;
-                            notice = format!("正在删除会话 #{id}…");
+                            notice = format!(
+                                "正在删除会话 {}…",
+                                path.file_stem().unwrap_or_default().to_string_lossy()
+                            );
                             delete_task = Some(std::thread::spawn(move || {
-                                let conn = crate::network::read_database(&path)?;
-                                let ended: Option<String> = conn.query_row(
-                                    "SELECT ended_at FROM sessions WHERE id=?1",
-                                    [id],
-                                    |r| r.get(0),
-                                )?;
-                                anyhow::ensure!(ended.is_some(), "活动会话不可删除，请先停止采集");
-                                drop(conn);
                                 crate::storage::delete_session(&path, id)
                             }));
                         }
@@ -495,8 +432,18 @@ pub fn browse(paths: Vec<std::path::PathBuf>) -> Result<()> {
             continue;
         }
         match key.code {
-            KeyCode::Char('d') if response.is_none() => {
+            KeyCode::Delete if response.is_none() => {
                 if let Some(row) = rows.get(selection) {
+                    if row
+                        .0
+                        .parent()
+                        .and_then(Path::parent)
+                        .and_then(Path::file_name)
+                        .is_some_and(|name| name == "pending")
+                    {
+                        notice = "暂存会话请使用恢复命令整体保存或丢弃".into();
+                        continue;
+                    }
                     delete_target = Some(row.clone());
                     delete_prompt = Some(crate::ui::DeletePrompt::new());
                 }
@@ -581,16 +528,204 @@ pub fn navigate(response: &Response, key: crossterm::event::KeyCode) -> Option<Q
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::{
+        domain::Measurement,
+        protocol::{
+            tests::{packet, status},
+            Calibration, Decoder,
+        },
+        recording::{Config, RecordedBatch, Resampler},
+        source::{Batch, SessionInfo},
+        storage::Store,
+    };
+    fn info() -> SessionInfo {
+        SessionInfo {
+            device: "synthetic".into(),
+            transport: "usb-cc",
+            calibration: status(),
+            received: chrono::DateTime::from_timestamp_micros(1_700_000_000_000_000).unwrap(),
+            name: None,
+        }
+    }
     #[test]
-    fn full_session_is_weighted_bounded_and_read_only() {
+    fn integer_ranges_preserve_first_point_negative_energy_and_timestamp_offsets() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("old.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE sessions(id INTEGER PRIMARY KEY); INSERT INTO sessions VALUES(1); CREATE TABLE measurements(id INTEGER PRIMARY KEY,session_id INTEGER,ts TEXT,voltage_v REAL,current_a REAL,power_w REAL,source_count INTEGER,voltage_max REAL); INSERT INTO measurements VALUES(1,1,'2026-01-01T00:00:00Z',1,2,3,1,9),(2,1,'2026-01-01T00:00:01Z',3,4,5,3,3);").unwrap();
-        drop(conn);
-        let before = std::fs::read(&path).unwrap();
-        let result = read(
+        let path = dir.path().join("session.db");
+        let mut info = info();
+        info.transport = "jsonl";
+        let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        let mut store = Store::open(path.to_str().unwrap(), &info).unwrap();
+        let samples = (0..3)
+            .map(|index| {
+                (
+                    index,
+                    Measurement {
+                        timestamp: start + chrono::TimeDelta::microseconds(index as i64 * 100),
+                        device_id: "generic".into(),
+                        voltage_v: 1.0,
+                        current_a: -1.0,
+                        power_w: -1.0,
+                        energy_wh: -(index as f64 + 1.0),
+                        status: "valid".into(),
+                        raw: vec![],
+                    },
+                )
+            })
+            .collect();
+        store
+            .insert_batches(&[Batch {
+                frame: vec![],
+                packet_id: None,
+                received: start,
+                samples,
+                gaps: 0,
+                invalid: 0,
+                usb: None,
+            }])
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let full = read(
+            &path,
+            1,
+            &Query {
+                points: Some(1),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(full.statistics.samples, 3);
+        assert_eq!(full.statistics.energy_wh, -3.0);
+        assert_eq!(full.points[0].voltage_v, 1.0);
+        let range = Query {
+            from: Some("2026-01-01T01:00:00.0001+01:00".into()),
+            to: Some("2026-01-01T00:00:00.000200Z".into()),
+            points: Some(2),
+        };
+        let narrow = read(&path, 1, &range, &cancel).unwrap();
+        assert_eq!(narrow.statistics.samples, 2);
+        assert_eq!(narrow.statistics.energy_wh, -2.0);
+        assert!(read(&path, 2, &Query::default(), &cancel).is_err());
+        assert!(read(&path, 1, &Query::default(), &AtomicBool::new(true)).is_err());
+    }
+    #[test]
+    fn native_history_uses_summaries_and_decodes_boundary_frames_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.db");
+        let info = info();
+        let mut store = Store::open(path.to_str().unwrap(), &info).unwrap();
+        let mut decoder = Decoder::new(
+            Calibration::parse(&info.calibration).unwrap(),
+            info.device.clone(),
+        );
+        let mut expected = Vec::new();
+        for id in [u32::MAX, 1] {
+            let mut raw = packet(id);
+            raw[6 + 3 * 4..8 + 3 * 4].copy_from_slice(&100_u16.to_le_bytes());
+            let batch = decoder.decode(raw, info.received).unwrap();
+            expected.extend(batch.samples.iter().map(|(_, value)| value.clone()));
+            store.insert_batches(&[batch]).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let full = read(
+            &path,
+            1,
+            &Query {
+                points: Some(1),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(full.statistics.samples, 1600);
+        assert!((full.statistics.energy_wh - expected.last().unwrap().energy_wh).abs() < 1e-15);
+        assert_eq!(full.points.len(), 1);
+        assert!(full.points[0].break_before);
+        assert_eq!(full.statistics.maximum_voltage_v, expected[3].voltage_v);
+        let range = Query {
+            from: Some(expected[4].timestamp.to_rfc3339()),
+            to: Some(expected[9].timestamp.to_rfc3339()),
+            points: Some(2),
+        };
+        let narrow = read(&path, 1, &range, &cancel).unwrap();
+        assert_eq!(narrow.statistics.samples, 6);
+        assert_eq!(narrow.statistics.maximum_voltage_v, expected[4].voltage_v);
+        let expected_energy = expected[9].energy_wh - expected[3].energy_wh;
+        assert!((narrow.statistics.energy_wh - expected_energy).abs() < 1e-15);
+        let c = crate::storage::read_connection(&path).unwrap();
+        let plan:String=c.query_row("EXPLAIN QUERY PLAN SELECT id FROM frames WHERE native=1 AND start_us>=?1 AND start_us<=?2 AND end_us>=?3",rusqlite::params![0_i64,1_i64,0_i64],|row|row.get(3)).unwrap();
+        assert!(plan.contains("frames_time"), "{plan}");
+    }
+    #[test]
+    fn aggregate_history_preserves_extrema_counts_and_packet_gap_breaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.db");
+        let info = info();
+        let mut store = Store::open_config(
+            path.to_str().unwrap(),
+            &info,
+            Config {
+                sample_rate_hz: 100,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let mut decoder = Decoder::new(
+            Calibration::parse(&info.calibration).unwrap(),
+            info.device.clone(),
+        );
+        let mut sampler = Resampler::new(100);
+        let mut last_energy = 0.0;
+        for id in [0, 2] {
+            let batch = decoder.decode(packet(id), info.received).unwrap();
+            last_energy = batch.samples.last().unwrap().1.energy_wh;
+            store.insert_recorded(&[sampler.process(batch)]).unwrap();
+        }
+        if let Some(record) = sampler.finish() {
+            store
+                .insert_recorded(&[RecordedBatch {
+                    records: vec![record],
+                    ..Default::default()
+                }])
+                .unwrap();
+        }
+        let full = read(
+            &path,
+            1,
+            &Query {
+                points: Some(50),
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(full.statistics.samples, 1600);
+        assert!(full.points.iter().any(|point| point.break_before));
+        assert!((full.statistics.energy_wh - last_energy).abs() < 1e-15);
+        assert_eq!(
+            full.statistics.average_voltage_v,
+            full.statistics.maximum_voltage_v
+        );
+    }
+    #[test]
+    fn invalid_samples_keep_original_indexes_and_do_not_gain_energy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.db");
+        let info = info();
+        let mut store = Store::open(path.to_str().unwrap(), &info).unwrap();
+        let mut decoder = Decoder::new(
+            Calibration::parse(&info.calibration).unwrap(),
+            info.device.clone(),
+        );
+        let mut raw = packet(0);
+        raw[8 + 3 * 4..10 + 3 * 4].copy_from_slice(&0_u16.to_le_bytes());
+        let batch = decoder.decode(raw, info.received).unwrap();
+        let expected = batch.samples.last().unwrap().1.energy_wh;
+        assert_eq!(batch.invalid, 1);
+        store.insert_batches(&[batch]).unwrap();
+        let full = read(
             &path,
             1,
             &Query {
@@ -600,17 +735,8 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(result.points.len(), 1);
-        assert_eq!(result.points[0].samples, 4);
-        assert_eq!(result.points[0].voltage_v, 2.5);
-        assert_eq!(result.points[0].max[0], 9.0);
-        assert_eq!(result.statistics.samples, 4);
-        assert_eq!(result.statistics.average_voltage_v, 2.5);
-        assert_eq!(result.statistics.maximum_voltage_v, 9.0);
-        assert_eq!(result.statistics.duration_secs, 1.0);
-        assert!(result.points[0].break_before);
-        assert_eq!(before, std::fs::read(&path).unwrap());
-        assert!(read(&path, 2, &Query::default(), &AtomicBool::new(false)).is_err());
-        assert!(read(&path, 1, &Query::default(), &AtomicBool::new(true)).is_err());
+        assert_eq!(full.statistics.samples, 799);
+        assert!(full.points[0].break_before);
+        assert!((full.statistics.energy_wh - expected).abs() < 1e-15);
     }
 }

@@ -10,7 +10,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, sync_channel, Receiver, RecvTimeoutError},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -91,17 +91,12 @@ struct Recovery {
     pending: VecDeque<RecordedBatch>,
     db: String,
     config: Config,
-    staging: bool,
 }
 impl Recovery {
     fn write(&mut self, shared: &Arc<Mutex<Shared>>) -> Result<()> {
         if self.store.is_none() {
             if let Some(info) = &self.info {
-                let store = if self.staging {
-                    Store::open_staging(&self.db, info, self.config)?
-                } else {
-                    Store::open_config(&self.db, info, self.config)?
-                };
+                let store = Store::open_config(&self.db, info, self.config)?;
                 shared.lock().unwrap().session_id = Some(store.session_id());
                 self.store = Some(store);
             }
@@ -140,21 +135,15 @@ pub struct Runtime {
     writer: Option<JoinHandle<Recovery>>,
     recovery: Option<Recovery>,
     barrier: Barrier,
+    capacity: Arc<(Mutex<()>, Condvar)>,
 }
 impl Runtime {
     #[cfg(test)]
     pub fn start(source: Box<dyn DataSource>, db: String) -> Self {
         Self::start_config(source, db, Config::default())
     }
-    /// Write directly to a final database, checkpointing when the session ends.
+    /// The caller chooses the session path and publishes the stopped file.
     pub fn start_config(source: Box<dyn DataSource>, db: String, config: Config) -> Self {
-        Self::start_with(source, db, config, false)
-    }
-    /// Write to a per-run staging database that is imported later and never checkpointed.
-    pub fn start_staging(source: Box<dyn DataSource>, db: String, config: Config) -> Self {
-        Self::start_with(source, db, config, true)
-    }
-    fn start_with(source: Box<dyn DataSource>, db: String, config: Config, staging: bool) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             config,
             ..Shared::default()
@@ -162,6 +151,7 @@ impl Runtime {
         let cancel = Arc::new(AtomicBool::new(false));
         // Separate bounded ingress accounts for at most eight decoded USB packets.
         let (tx, rx) = sync_channel(8);
+        let capacity = Arc::new((Mutex::new(()), Condvar::new()));
         let barrier = Barrier { tx: tx.clone() };
         let (jobs, job_rx) = sync_channel(4);
         let (state, stop) = (shared.clone(), cancel.clone());
@@ -172,7 +162,6 @@ impl Runtime {
                 pending: VecDeque::new(),
                 db,
                 config,
-                staging,
             };
             let mut failed = false;
             while let Ok(job) = job_rx.recv() {
@@ -193,7 +182,7 @@ impl Runtime {
                         WriteJob::Snapshot(reply) => {
                             let snapshot = (|| -> Result<rusqlite::Connection> {
                                 ensure!(!failed, "write failed; cannot export uncommitted capture");
-                                let c = crate::network::read_database(std::path::Path::new(
+                                let c = crate::storage::read_connection(std::path::Path::new(
                                     &recovery.db,
                                 ))?;
                                 c.execute_batch("BEGIN")?;
@@ -225,13 +214,16 @@ impl Runtime {
             recovery
         });
         let (state, stop) = (shared.clone(), cancel.clone());
-        let processor = thread::spawn(move || process(rx, jobs, state, stop, config));
+        let room = capacity.clone();
+        let processor = thread::spawn(move || process(rx, jobs, state, stop, config, room));
         let (state, stop) = (shared.clone(), cancel.clone());
+        let room = capacity.clone();
         let acquisition = thread::spawn(move || {
             let sink = Sink {
                 tx: tx.clone(),
                 cancel: stop.clone(),
                 shared: state.clone(),
+                capacity: room,
             };
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.run(&sink)));
@@ -250,6 +242,7 @@ impl Runtime {
             writer: Some(writer),
             recovery: None,
             barrier,
+            capacity,
         }
     }
     pub fn barrier(&self) -> Barrier {
@@ -257,6 +250,7 @@ impl Runtime {
     }
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.capacity.1.notify_all();
         for handle in [&mut self.acquisition, &mut self.processor] {
             if let Some(h) = handle.take() {
                 if h.join().is_err() {
@@ -292,7 +286,14 @@ impl Runtime {
             "uncommitted capture: {} input samples remain",
             s.accepted.saturating_sub(s.saved_source)
         );
+        drop(s);
+        self.recovery = None;
         Ok(())
+    }
+    /// Release pending memory and file handles after an explicit discard.
+    pub fn release_storage(&mut self) {
+        self.stop();
+        self.recovery = None;
     }
     pub fn reset_metrics(&self) {
         let mut state = self.shared.lock().unwrap();
@@ -312,6 +313,7 @@ fn process(
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
     config: Config,
+    capacity: Arc<(Mutex<()>, Condvar)>,
 ) {
     let mut metrics = Metrics::default();
     let mut history = crate::history::History::default();
@@ -328,7 +330,7 @@ fn process(
         }
         let size = b.memory();
         let mut s = shared.lock().unwrap();
-        s.records += b.records.len() as u64;
+        s.records += b.record_count(config.sample_rate_hz);
         s.buffered_bytes += size;
         *bytes += size;
         pending.push_back(b);
@@ -357,11 +359,27 @@ fn process(
             }
         }
         let message = rx.recv_timeout(Duration::from_millis(20));
+        if message.is_ok() {
+            let _guard = capacity.0.lock().unwrap();
+            capacity.1.notify_one();
+        }
         let end = matches!(
             message,
             Ok(Message::End) | Err(RecvTimeoutError::Disconnected)
         );
         let result = (|| -> Result<()> {
+            if matches!(&message, Ok(Message::Batch(_) | Message::Usb(_)))
+                && shared.lock().unwrap().buffered_bytes
+                    >= (config.buffer_size_bytes + largest_block) * 2
+                && !cancel.load(Ordering::Relaxed)
+            {
+                shared.lock().unwrap().storage_fault = true;
+                fault(
+                    &shared,
+                    &cancel,
+                    "both recording buffers full; capture stopped (backpressure)".into(),
+                );
+            }
             match message {
                 Ok(Message::Ready(info)) => {
                     capture_started = Some(Instant::now());
@@ -369,17 +387,6 @@ fn process(
                         .context("database writer disconnected")?;
                 }
                 Ok(Message::Batch(batch)) => {
-                    if shared.lock().unwrap().buffered_bytes
-                        >= (config.buffer_size_bytes + largest_block) * 2
-                        && !cancel.load(Ordering::Relaxed)
-                    {
-                        shared.lock().unwrap().storage_fault = true;
-                        fault(
-                            &shared,
-                            &cancel,
-                            "both recording buffers full; capture stopped (backpressure)".into(),
-                        );
-                    }
                     if batch.gaps > 0 {
                         history.break_line();
                     }
@@ -404,12 +411,44 @@ fn process(
                     largest_block = largest_block.max(recorded.memory());
                     add(recorded, &mut pending, &mut bytes);
                 }
+                Ok(Message::Usb(batch)) => {
+                    if batch.gaps > 0 {
+                        history.break_line();
+                    }
+                    if let Some(first) = batch.samples.first() {
+                        let mut measurement = first.measurement(
+                            batch.usb.first_timestamp,
+                            Arc::clone(&batch.device_id),
+                            Arc::clone(&batch.status),
+                        );
+                        let mut previous = None;
+                        for sample in &batch.samples {
+                            if previous.is_some_and(|index| sample.index != index + 1)
+                                || (previous.is_none() && sample.index > 0)
+                            {
+                                history.break_line();
+                            }
+                            previous = Some(sample.index);
+                            sample.update_measurement(batch.usb.first_timestamp, &mut measurement);
+                            history.observe(&measurement);
+                            metrics.observe_values(&measurement);
+                        }
+                        metrics.latest = Some(measurement);
+                    }
+                    if batch.invalid > 0 {
+                        history.break_line();
+                    }
+                    let recorded = sampler.process_usb(batch);
+                    largest_block = largest_block.max(recorded.memory());
+                    add(recorded, &mut pending, &mut bytes);
+                }
                 Ok(Message::Snapshot(reply)) => {
                     if let Some(r) = sampler.finish() {
                         add(
                             RecordedBatch {
                                 frame: None,
                                 records: vec![r],
+                                ..Default::default()
                             },
                             &mut pending,
                             &mut bytes,
@@ -425,6 +464,7 @@ fn process(
                             RecordedBatch {
                                 frame: None,
                                 records: vec![r],
+                                ..Default::default()
                             },
                             &mut pending,
                             &mut bytes,
@@ -574,9 +614,7 @@ mod tests {
         }
         let snapshot = capture.barrier().snapshot().unwrap();
         let count: u64 = snapshot
-            .query_row("SELECT sum(source_count) FROM measurements", [], |r| {
-                r.get(0)
-            })
+            .query_row("SELECT saved_source_count FROM sessions", [], |r| r.get(0))
             .unwrap();
         assert!(count >= 3);
         thread::sleep(Duration::from_millis(300));
@@ -584,12 +622,12 @@ mod tests {
         capture.ensure_saved().unwrap();
         assert_eq!(
             snapshot
-                .query_row("SELECT sum(source_count) FROM measurements", [], |r| r
+                .query_row("SELECT saved_source_count FROM sessions", [], |r| r
                     .get::<_, u64>(0))
                 .unwrap(),
             count
         );
-        let conn = crate::network::read_database(&path).unwrap();
+        let conn = crate::storage::read_connection(&path).unwrap();
         let summary: (u64, u64, String) = conn
             .query_row(
                 "SELECT saved_count,saved_source_count,outcome FROM sessions",
@@ -605,7 +643,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("retry.db");
         let conn = crate::storage::open_database(path.to_str().unwrap()).unwrap();
-        conn.execute_batch("CREATE TRIGGER reject_sample BEFORE INSERT ON measurements BEGIN SELECT RAISE(FAIL,'temporary disk failure'); END;").unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_sample BEFORE INSERT ON chunks BEGIN SELECT RAISE(FAIL,'temporary disk failure'); END;").unwrap();
         let mut capture = Runtime::start(Box::new(MockSource), path.to_str().unwrap().into());
         while capture.shared.lock().unwrap().accepted < 3 {
             thread::sleep(Duration::from_millis(10));
@@ -620,39 +658,43 @@ mod tests {
         assert_eq!(s.accepted, s.saved_source);
         assert_eq!(s.buffered_bytes, 0);
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM measurements", [], |r| r
-                .get::<_, u64>(0))
-                .unwrap(),
+            conn.query_row(
+                "SELECT coalesce(sum(record_count),0) FROM chunks",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
             s.saved
         );
     }
     #[test]
-    fn stop_flushes_and_restart_creates_new_session() {
+    fn stop_flushes_and_restart_uses_separate_session_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.db").to_str().unwrap().to_owned();
-        for _ in 0..2 {
-            let mut runtime = Runtime::start(Box::new(MockSource), path.clone());
+        for run in 0..2 {
+            let path = dir.path().join(format!("capture-{run}.db"));
+            let mut runtime = Runtime::start(Box::new(MockSource), path.to_str().unwrap().into());
             let deadline = Instant::now() + Duration::from_secs(5);
             while runtime.shared.lock().unwrap().accepted < 2 && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
             runtime.reset_metrics();
-            runtime.stop();
-            let s = runtime.shared.lock().unwrap();
-            assert!(s.saved >= 2);
-            assert_eq!(s.accepted, s.saved);
-            assert_eq!(s.state, State::Stopped);
+            runtime.ensure_saved().unwrap();
+            runtime.ensure_saved().unwrap();
+            assert!(runtime.recovery.is_none());
+            let state = runtime.shared.lock().unwrap();
+            assert!(state.saved >= 2);
+            assert_eq!(state.accepted, state.saved);
+            assert_eq!(state.state, State::Stopped);
+            let conn = rusqlite::Connection::open(path).unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM sessions WHERE id=1 AND outcome='complete' AND ended_at IS NOT NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                ).unwrap(),
+                1,
+            );
         }
-        let conn = rusqlite::Connection::open(path).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM sessions WHERE outcome='complete' AND ended_at IS NOT NULL",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            2
-        );
     }
     #[test]
     fn failed_database_cancels_and_surfaces_error() {
@@ -681,6 +723,7 @@ mod tests {
             tx,
             cancel: Arc::new(AtomicBool::new(false)),
             shared,
+            capacity: Arc::new((Mutex::new(()), Condvar::new())),
         };
         sink.tx
             .send(Message::Ready(SessionInfo {
@@ -743,16 +786,9 @@ mod tests {
     fn writer_failure_rolls_back_and_records_unsaved_samples() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("write-failure.db");
-        let info = SessionInfo {
-            device: "synthetic".into(),
-            transport: "mock",
-            calibration: vec![],
-            received: chrono::Utc::now(),
-            name: None,
-        };
-        drop(Store::open(path.to_str().unwrap(), &info).unwrap());
+        drop(crate::storage::open_database(path.to_str().unwrap()).unwrap());
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TRIGGER reject_sample BEFORE INSERT ON measurements BEGIN SELECT RAISE(FAIL,'synthetic disk failure'); END;").unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_sample BEFORE INSERT ON frames BEGIN SELECT RAISE(FAIL,'synthetic disk failure'); END;").unwrap();
         let mut runtime = Runtime::start(Box::new(DisconnectSource), path.to_str().unwrap().into());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !runtime.cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
@@ -770,7 +806,7 @@ mod tests {
         );
         let summary: (String, u64, u64) = conn
             .query_row(
-                "SELECT outcome,accepted_count,saved_count FROM sessions WHERE id=2",
+                "SELECT outcome,accepted_count,saved_count FROM sessions WHERE id=1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -804,5 +840,89 @@ mod tests {
         assert_eq!(s.saved, 200);
         assert_eq!(s.dropped, 0);
         assert!(s.error.as_ref().unwrap().contains("decode replay JSONL"));
+    }
+    struct UsbPackets {
+        compact: bool,
+    }
+    impl DataSource for UsbPackets {
+        fn run(self: Box<Self>, sink: &Sink) -> Result<()> {
+            use crate::protocol::{
+                tests::{packet, status},
+                Calibration, Decoder,
+            };
+            sink.ready("synthetic".into(), "usb-cc", status())?;
+            let mut decoder = Decoder::new(Calibration::parse(&status())?, "synthetic".into());
+            let received = chrono::DateTime::from_timestamp_micros(1_700_000_000_000_000).unwrap();
+            for id in [0, 1, 4] {
+                let mut frame = packet(id);
+                frame[6 + 77 * 4..8 + 77 * 4].copy_from_slice(&5000_u16.to_le_bytes());
+                frame[8 + 200 * 4..10 + 200 * 4].copy_from_slice(&0x4000_u16.to_le_bytes());
+                if id == 4 {
+                    frame[8..10].copy_from_slice(&0_u16.to_le_bytes());
+                }
+                if self.compact {
+                    sink.usb(decoder.decode_usb(frame, received)?)?;
+                } else {
+                    sink.batch(decoder.decode(frame, received)?)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn compact_usb_preserves_live_statistics_history_and_aggregate_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        for rate in [10000, 1000, 1] {
+            let mut snapshots = Vec::new();
+            for compact in [false, true] {
+                let path = dir.path().join(format!("{rate}-{compact}.db"));
+                let mut runtime = Runtime::start_config(
+                    Box::new(UsbPackets { compact }),
+                    path.to_str().unwrap().into(),
+                    Config {
+                        sample_rate_hz: rate,
+                        ..Config::default()
+                    },
+                );
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while runtime.shared.lock().unwrap().accepted < 2399 {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                runtime.ensure_saved().unwrap();
+                let shared = runtime.shared.lock().unwrap().clone();
+                assert_eq!(shared.accepted, 2399);
+                assert_eq!(shared.saved_source, 2399);
+                assert_eq!(shared.records, shared.saved);
+                assert_eq!(shared.gaps, 2);
+                assert_eq!(shared.invalid, 1);
+                snapshots.push(shared);
+            }
+            let (expanded, compact) = (&snapshots[0], &snapshots[1]);
+            assert_eq!(expanded.saved, compact.saved);
+            assert_eq!(expanded.metrics.count, compact.metrics.count);
+            assert_eq!(
+                expanded.metrics.average_voltage,
+                compact.metrics.average_voltage
+            );
+            assert_eq!(
+                expanded.metrics.average_current,
+                compact.metrics.average_current
+            );
+            assert_eq!(
+                expanded.metrics.average_power,
+                compact.metrics.average_power
+            );
+            assert_eq!(expanded.metrics.peak_power, compact.metrics.peak_power);
+            assert_eq!(
+                serde_json::to_value(&expanded.metrics.latest).unwrap(),
+                serde_json::to_value(&compact.metrics.latest).unwrap(),
+            );
+            assert_eq!(
+                serde_json::to_value(expanded.history.buckets()).unwrap(),
+                serde_json::to_value(compact.history.buckets()).unwrap(),
+            );
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, ensure, Result};
 use gpui::{px, size, App, AppContext, Application, Bounds, WindowBounds, WindowOptions};
 
-use crate::{source, workspace::CaptureWorkspace, Args};
+use crate::{operation::Capture, source, Args};
 
 pub mod chart;
 pub mod dashboard;
@@ -15,12 +15,15 @@ pub use dashboard::{Dashboard, Summary};
 pub fn run(args: &Args) -> Result<()> {
     let result = run_inner(args);
     if let Err(error) = &result {
-        log_line(&args.db, &format!("错误：{error:#}"));
+        log_line(&args.data_dir, &format!("错误：{error:#}"));
     }
     result
 }
 
 fn run_inner(args: &Args) -> Result<()> {
+    if args.handle_pending()? {
+        return Ok(());
+    }
     if args.list_devices {
         return source::usb::list_devices();
     }
@@ -35,12 +38,8 @@ fn run_inner(args: &Args) -> Result<()> {
         args.usb || args.mock || args.replay.is_some() || args.port.is_some(),
         "choose --usb, --mock, --replay or --port"
     );
-    let workspace = CaptureWorkspace::new(&args.db)?;
-    let target = workspace.target.display().to_string();
-    let cache = workspace.database.display().to_string();
-    let config = args.config();
-    let runtime = crate::runtime::Runtime::start_staging(args.source(), cache.clone(), config);
-    let args = args.clone();
+    let capture = Capture::new(args)?;
+    let target = capture.target.clone();
     let summary = Arc::new(Mutex::new(None::<Summary>));
     let handle = summary.clone();
     let log_target = target.clone();
@@ -62,11 +61,7 @@ fn run_inner(args: &Args) -> Result<()> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |_, cx| {
-                cx.new(|cx| {
-                    Dashboard::new(runtime, workspace, target, cache, args, config, handle, cx)
-                })
-            },
+            move |_, cx| cx.new(|cx| Dashboard::new(capture, handle, cx)),
         );
         match window {
             Ok(_) => cx.activate(true),
@@ -82,15 +77,11 @@ fn run_inner(args: &Args) -> Result<()> {
             summary.totals.received,
             summary.totals.accepted,
             summary.totals.staged,
-            if summary.saved {
-                summary.totals.staged
-            } else {
-                0
-            },
+            summary.saved,
             summary.totals.gaps,
             summary.totals.invalid,
             summary.totals.dropped,
-            if summary.saved {
+            if summary.saved>0 {
                 summary.target.as_str()
             } else {
                 "discarded"
@@ -114,7 +105,7 @@ fn run_inner(args: &Args) -> Result<()> {
 /// Appends a timestamped line to iot-power-gui.log next to the target database.
 fn log_line(target: &str, line: &str) {
     use std::io::Write;
-    let path = std::path::Path::new(target).with_file_name("iot-power-gui.log");
+    let path = std::path::Path::new(target).join("iot-power-gui.log");
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

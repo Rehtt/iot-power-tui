@@ -52,7 +52,7 @@ impl DeletePrompt {
         }
         None
     }
-    pub fn render(&self, f: &mut Frame<'_>, id: i64, name: &str, records: u64) {
+    pub fn render(&self, f: &mut Frame<'_>, id: impl std::fmt::Display, name: &str, records: u64) {
         let state = if self.busy {
             "正在删除，请稍候…"
         } else {
@@ -72,7 +72,7 @@ impl DeletePrompt {
 pub struct SessionPrompt {
     pub choice: usize,
     pub name: String,
-    pub closed: bool,
+    pub error: Option<String>,
     replace: bool,
 }
 impl SessionPrompt {
@@ -80,14 +80,13 @@ impl SessionPrompt {
         Self {
             choice: 0,
             name,
-            closed: false,
+            error: None,
             replace: true,
         }
     }
     pub fn key(&mut self, key: KeyEvent) -> Option<SessionChoice> {
         if key.code == KeyCode::Esc {
-            self.closed = true;
-            return Some(SessionChoice::Discard);
+            return Some(SessionChoice::Cancel);
         }
         match key.code {
             KeyCode::Up
@@ -96,14 +95,14 @@ impl SessionPrompt {
             | KeyCode::Down
             | KeyCode::Right
             | KeyCode::Tab => self.choice = 1 - self.choice,
-            KeyCode::Char('n') if self.replace => return Some(SessionChoice::Discard),
-            KeyCode::Char('y') if self.replace => self.choice = 0,
             KeyCode::Enter if self.choice == 1 => return Some(SessionChoice::Discard),
             KeyCode::Enter => {
                 let n = self.name.trim().to_string();
                 if validate_session_name(&n) {
+                    self.name = n;
                     return Some(SessionChoice::Save);
                 }
+                self.error = Some("名称需为 1–128 字节且不含控制字符".into());
             }
             KeyCode::Backspace => {
                 if self.replace {
@@ -127,7 +126,18 @@ impl SessionPrompt {
         None
     }
     pub fn render(&self, f: &mut Frame<'_>) {
-        modal(f, " 会话切换 ", &format!("保存旧会话并创建新会话？\n名称：{}\n输入名称后按 Enter 保存；n 直接丢弃。\n名称长度 1–128 字节。", self.name), Some(self.choice));
+        let text = format!(
+            "如何处理未确认的会话？\n名称：{}\nTab 选择，Enter 确认，Esc 取消。\n{}",
+            self.name,
+            self.error.as_deref().unwrap_or("名称长度 1–128 字节。")
+        );
+        modal_choices(
+            f,
+            " 会话切换 ",
+            &text,
+            Some(self.choice),
+            &["保存并新建", "丢弃并新建"],
+        );
     }
 }
 impl UiState {
@@ -358,7 +368,11 @@ pub fn render(f: &mut Frame<'_>, v: View<'_>) {
                 footer.push_str(&format!("\n{error}"));
             }
         } else if !compact {
-            footer.push_str(if v.remote {"\n详细数据保存在服务端；[h] 历史会话 [d] 下载 SQLite"}else{"\n数据尚未写入最终数据库，退出时选择保存。\n图表保留最小/最大值；USB 时间为估算时间。"});
+            footer.push_str(if v.remote {
+                "\n详细数据保存在服务端；[h] 历史会话 [d] 下载 SQLite"
+            } else {
+                "\n[h] 浏览历史，停止或退出时选择保存。\n图表保留最小/最大值；USB 时间为估算时间。"
+            });
         }
         f.render_widget(
             Paragraph::new(footer)
@@ -370,12 +384,12 @@ pub fn render(f: &mut Frame<'_>, v: View<'_>) {
     }
     if let Some(progress) = v.progress {
         let text = format!(
-            "{}\n{} / {} 记录\n请等待操作完成…",
+            "{}\n{} / {} 会话\n请等待操作完成…",
             progress.message, progress.done, progress.total
         );
         modal(f, " 处理中 ", &text, None);
     } else if let Some(choice) = v.settings.dialog {
-        let mut text=format!("是否保存本次启动期间的数据？\n{} 个会话，{} 个已接受样本，{} 条已暂存记录\n目标：{}\n\n确认前采集继续；选择后停止并处理全部会话。",v.totals.sessions,v.totals.accepted,v.totals.staged,v.target);
+        let mut text=format!("是否保存尚未处理的数据？\n{} 个会话，{} 个已接受样本，{} 条已暂存记录\n目标：{}\n\n确认前采集继续；选择后仅处理未确认的会话。",v.totals.sessions,v.totals.accepted,v.totals.staged,v.target);
         if let Some(notice) = v.notice.or(v.totals.error.as_deref()) {
             text.push_str(&format!("\n\n{notice}\n缓存保留于：{}", v.cache));
         }
@@ -637,6 +651,20 @@ mod tests {
             assert_eq!(ui.key(KeyCode::Enter.into()), Action::Finish(Finish::Save));
         }
     }
+    #[test]
+    fn rotate_requires_an_explicit_choice_to_discard() {
+        let mut prompt = SessionPrompt::new("synthetic".into());
+        assert_eq!(prompt.key(KeyCode::Char('n').into()), None);
+        assert_eq!(prompt.name, "n");
+        assert_eq!(prompt.key(KeyCode::Esc.into()), Some(SessionChoice::Cancel));
+        let mut prompt = SessionPrompt::new("synthetic".into());
+        prompt.key(KeyCode::Tab.into());
+        assert_eq!(
+            prompt.key(KeyCode::Enter.into()),
+            Some(SessionChoice::Discard)
+        );
+    }
+
     #[test]
     fn delete_prompt_is_modal_and_reports_busy_or_error() {
         let mut prompt = DeletePrompt::new();

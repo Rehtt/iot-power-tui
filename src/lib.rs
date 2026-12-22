@@ -31,7 +31,7 @@ use std::io::stdout;
 
 #[derive(Parser, Debug, Clone)]
 #[command(name="iot-power-tui",about="IoT Power CC USB 终端采集工具",group(ArgGroup::new("source").args(["usb","mock","replay","port","list_devices"]).required(false)))]
-#[command(group(ArgGroup::new("input_or_mode").args(["usb", "mock", "replay", "port", "list_devices", "service", "client", "history"]).required(true).multiple(true)))]
+#[command(group(ArgGroup::new("input_or_mode").args(["usb", "mock", "replay", "port", "list_devices", "service", "client", "history","recover","discard_pending","pending"]).required(true).multiple(true)))]
 #[command(group(ArgGroup::new("remote").args(["service", "client"])))]
 #[command(group(ArgGroup::new("usb_mode").args(["usb", "service"]).multiple(true)))]
 pub struct Args {
@@ -39,7 +39,7 @@ pub struct Args {
     pub usb: bool,
     #[arg(long, conflicts_with_all=["client","list_devices"])]
     pub service: bool,
-    #[arg(long, conflicts_with_all=["usb","mock","replay","port","device","list_devices","db","baud"])]
+    #[arg(long, conflicts_with_all=["usb","mock","replay","port","device","list_devices","data_dir","baud"])]
     pub client: bool,
     #[arg(long, conflicts_with_all=["usb","mock","replay","port","service","client","list_devices","device"])]
     pub history: bool,
@@ -60,8 +60,17 @@ pub struct Args {
     pub mock: bool,
     #[arg(long)]
     pub replay: Option<String>,
-    #[arg(long, default_value = "./data/iot-power.db")]
-    pub db: String,
+    /// List idle capture groups left by previous runs.
+    #[arg(long,conflicts_with_all=["source","remote","history","recover","discard_pending"])]
+    pub pending: bool,
+    /// Publish the committed segments of a pending capture UUID.
+    #[arg(long, conflicts_with_all=["source","remote","history","discard_pending"])]
+    pub recover: Option<uuid::Uuid>,
+    /// Permanently discard the pending capture UUID.
+    #[arg(long, conflicts_with_all=["source","remote","history"])]
+    pub discard_pending: Option<uuid::Uuid>,
+    #[arg(long = "data-dir", value_name = "DIR", default_value = "./data")]
+    pub data_dir: String,
     /// Bytes per recording buffer (two buffers); M is decimal, MiB is binary.
     #[arg(long, default_value="10M",value_parser=recording::parse_size,conflicts_with_all=["client","list_devices"])]
     pub buffer_size: usize,
@@ -70,6 +79,25 @@ pub struct Args {
     pub sample_rate: u32,
 }
 impl Args {
+    pub fn handle_pending(&self) -> Result<bool> {
+        let root = std::path::Path::new(&self.data_dir);
+        if let Some(id) = self.recover.or(self.discard_pending) {
+            workspace::resolve_pending(root, id, self.recover.is_some())?;
+            return Ok(true);
+        }
+        if !self.client && !self.list_devices && !self.history {
+            for id in workspace::pending(root)? {
+                if self.pending {
+                    println!("{id}");
+                    continue;
+                }
+                eprintln!(
+                    "发现暂存会话 {id}，使用 --recover {id} 保存或 --discard-pending {id} 丢弃"
+                );
+            }
+        }
+        Ok(self.pending)
+    }
     pub fn config(&self) -> recording::Config {
         recording::Config {
             buffer_size_bytes: self.buffer_size,
@@ -159,7 +187,7 @@ mod tests {
         }
         for arguments in [
             vec!["app", "--service", "--client"],
-            vec!["app", "--client", "--db", "capture.db"],
+            vec!["app", "--client", "--data-dir", "capture"],
             vec!["app", "--client", "--mock"],
             vec!["app", "--mock", "--download-dir", "downloads"],
             vec!["app", "--service", "--list-devices"],

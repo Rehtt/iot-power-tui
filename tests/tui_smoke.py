@@ -56,69 +56,86 @@ def rows(database):
     with sqlite3.connect(database) as connection:
         return connection.execute(
             "SELECT accepted_count,saved_count,outcome,ended_at FROM sessions"
-        ).fetchall()
+        ).fetchone()
 
 
 def pending(parent):
-    return list((parent / ".iot-power-pending").glob("capture-*/capture.db"))
+    return list((parent / "pending").glob("*/*.db"))
 
 
-def sample_count(database):
-    with sqlite3.connect(database) as connection:
-        return connection.execute("SELECT count(*) FROM measurements").fetchone()[0]
+def saved(parent):
+    return sorted((parent / "sessions").glob("*/*.db"))
 
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        target = root / "final.db"
+        args = ["--mock", "--data-dir", str(root)]
         observed = []
 
         def check_unsaved(_, output):
-            assert not target.exists(), "Destination changed before save confirmation"
+            assert not saved(root)
             captures = pending(root)
             assert len(captures) == 1
-            observed.append((sample_count(captures[0]), len(output)))
+            observed.append((captures[0], rows(captures[0]), len(output)))
 
         code, output = run_tui(
-            ["--mock", "--db", str(target)],
+            args,
             [(0.3, b"1]3[2r"), (0.7, b"q"), (1.0, check_unsaved),
-             (1.4, check_unsaved), (1.5, b"\x1b"), (1.8, b"s"), (2.2, b"s"),
-             (2.7, b"\x03"), (2.9, b"\x1b[A"), (3.0, b"\r"),
-             (3.2, check_unsaved), (3.3, b"q"), (3.5, b"\x1b[B"),
-             (3.6, b"\x1b[A"), (3.8, b"\r")],
+             (1.4, check_unsaved), (1.5, b"\x1b"), (1.8, b"s"), (2.2, check_unsaved),
+             (2.3, b"\x1b"), (2.7, check_unsaved), (2.9, b"s"), (3.4, b"new\r"),
+             (4.1, b"\x03"), (4.3, b"\x1b[A"), (4.5, b"\r"),
+             (4.8, b"q"), (5.1, b"\x1b[B"), (5.3, b"\x1b[A"), (5.5, b"\r")],
         )
         assert code == 0, output[-3000:]
-        assert len(observed) == 3, "Up + Enter did not cancel the exit dialog"
-        assert observed[0][0] == observed[1][0] == 0, "Subthreshold cache wrote early"
-        assert observed[1][1] > observed[0][1], "Live display stopped while exit dialog was open"
-        sessions = rows(target)
+        assert len(observed) == 4
+        assert observed[0][1][1] == observed[1][1][1] == 0
+        assert observed[1][2] > observed[0][2]
+        assert observed[2][:2] == observed[3][:2] and observed[2][1][1] > 0
+        sessions = [rows(db) for db in saved(root)]
         assert len(sessions) == 2, sessions
         assert all(a == s and a > 0 and o == "complete" and e for a, s, o, e in sessions)
+        assert b"sessions=2" in output and f"saved={sum(row[1] for row in sessions)} ".encode() in output
         assert not pending(root)
-        print("PASS charts/arrows/confirm/cancel/continued capture/restart/save/Ctrl+C")
+        print("PASS continued capture, stop/cancel, rotate, save, cumulative totals")
 
-        original_count = sample_count(target)
-        code, output = run_tui(["--mock", "--db", str(target)], [(0.6, b"q"), (0.9, b"\x1b[B\r")])
-        assert code == 0, output[-2000:]
-        assert sample_count(target) == original_count and rows(target) == sessions
+        code, output = run_tui(args, [(0.6, b"q"), (0.9, b"\x1b[B\r")])
+        assert code == 0 and [rows(db) for db in saved(root)] == sessions
         assert not pending(root)
         print("PASS discard preserves historical sessions")
 
-        blocked = root / "blocked.db"
+        changed = root / "changed"
+        code, output = run_tui(
+            ["--mock", "--data-dir", str(changed)],
+            [(0.4, b"c"), (0.6, b"\x1b"), (0.8, b"c"), (1.0, b"10M\t1\r"),
+             (2.4, b"q"), (2.6, b"y")],
+        )
+        assert code == 0, output[-3000:]
+        segments = saved(changed)
+        assert len(segments) == 2 and segments[0].parent == segments[1].parent
+        for db, expected in zip(segments, (10000, 1)):
+            with sqlite3.connect(db) as connection:
+                rate, accepted, count, represented, outcome = connection.execute(
+                    "SELECT sample_rate_hz,accepted_count,saved_count,saved_source_count,outcome FROM sessions"
+                ).fetchone()
+            assert rate == expected and accepted == represented and outcome == "complete"
+            if rate == 1:
+                assert count < accepted
+        print("PASS reconfiguration publishes both segments together")
+
+        blocked = root / "blocked"
         blocked.mkdir()
+        (blocked / "sessions").touch()
 
         def unblock(_, output):
-            assert len(pending(root)) == 1 and sample_count(pending(root)[0]) > 0
-            blocked.rmdir()
+            assert len(pending(blocked)) == 1 and rows(pending(blocked)[0])[1] > 0
+            (blocked / "sessions").unlink()
 
         code, output = run_tui(
-            ["--mock", "--db", str(blocked)],
+            ["--mock", "--data-dir", str(blocked)],
             [(0.6, b"q"), (0.9, b"y"), (1.7, unblock), (2.0, b"\r")],
         )
-        assert code == 0 and blocked.is_file(), output[-3000:]
-        assert len(rows(blocked)) == 1 and not pending(root)
-        assert rows(blocked)[0][0] == sample_count(blocked)
+        assert code == 0 and len(saved(blocked)) == 1 and not pending(blocked), output[-3000:]
         print("PASS failed save preserves cache and retries without duplication")
 
         replay = root / "fault.jsonl"
@@ -126,21 +143,21 @@ def main():
                        "voltage_v": 5, "current_a": 0.1, "power_w": 0.5,
                        "energy_wh": 0, "status": "test", "raw": []}
         replay.write_text(json.dumps(measurement) + "\ninvalid json\n")
-        fault_target = root / "fault.db"
+        fault_target = root / "fault"
         code, output = run_tui(
-            ["--replay", str(replay), "--db", str(fault_target)],
+            ["--replay", str(replay), "--data-dir", str(fault_target)],
             [(0.7, b"q"), (1.0, b"y")],
         )
-        assert code == 1 and rows(fault_target)[0][2] == "incomplete", output[-3000:]
+        assert code == 1 and rows(saved(fault_target)[0])[:3] == (1, 1, "incomplete"), output[-3000:]
         print("PASS faulted capture can be saved with incomplete status")
 
         empty = root / "empty.jsonl"
         empty.touch()
-        empty_target = root / "empty.db"
+        empty_target = root / "empty"
         code, output = run_tui(
-            ["--replay", str(empty), "--db", str(empty_target)], [(0.5, b"q")],
+            ["--replay", str(empty), "--data-dir", str(empty_target)], [(0.5, b"q")],
         )
-        assert code == 0 and not empty_target.exists() and not pending(root)
+        assert code == 0 and not saved(empty_target) and not pending(empty_target)
         print("PASS empty capture exits without save dialog")
 
     result = subprocess.run([str(BINARY)], capture_output=True, check=False)

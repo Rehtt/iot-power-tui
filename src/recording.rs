@@ -1,5 +1,8 @@
 //! Recording policy is independent of full-rate live statistics.
-use crate::{domain::Measurement, source::Batch};
+use crate::{
+    domain::Measurement,
+    source::{Batch, UsbBatch},
+};
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -74,8 +77,7 @@ impl Record {
         self.aggregate.as_ref().map_or(1, |a| a.count)
     }
     pub fn memory(&self) -> usize {
-        let m = &self.measurement;
-        m.raw.capacity()
+        self.measurement.heap_bytes()
             + self
                 .aggregate
                 .as_ref()
@@ -90,18 +92,32 @@ pub struct Frame {
     pub raw: Vec<u8>,
     pub gaps: u64,
     pub invalid: u64,
+    pub usb: Option<crate::protocol::UsbFrameInfo>,
 }
 #[derive(Default, Debug)]
 pub struct RecordedBatch {
     pub frame: Option<Frame>,
     pub records: Vec<Record>,
+    pub memory_bytes: std::sync::OnceLock<usize>,
 }
 impl RecordedBatch {
+    pub fn record_count(&self, sample_rate_hz: u32) -> u64 {
+        if sample_rate_hz == 10000 && self.records.is_empty() {
+            self.frame
+                .as_ref()
+                .and_then(|f| f.usb.as_ref())
+                .map_or(0, |u| u64::from(u.sample_count))
+        } else {
+            self.records.len() as u64
+        }
+    }
     pub fn memory(&self) -> usize {
-        size_of::<Self>()
-            + self.frame.as_ref().map_or(0, |f| f.raw.capacity())
-            + self.records.capacity() * size_of::<Record>()
-            + self.records.iter().map(Record::memory).sum::<usize>()
+        *self.memory_bytes.get_or_init(|| {
+            size_of::<Self>()
+                + self.frame.as_ref().map_or(0, |f| f.raw.capacity())
+                + self.records.capacity() * size_of::<Record>()
+                + self.records.iter().map(Record::memory).sum::<usize>()
+        })
     }
 }
 pub struct Resampler {
@@ -150,10 +166,25 @@ impl Resampler {
         }
         Some(record)
     }
+    pub fn process_usb(&mut self, batch: UsbBatch) -> RecordedBatch {
+        if self.rate != 10000 {
+            return self.process(batch.into_batch());
+        }
+        self.process(Batch {
+            frame: batch.frame,
+            packet_id: Some(batch.packet_id),
+            received: batch.received,
+            samples: Vec::new(),
+            gaps: batch.gaps,
+            invalid: batch.invalid,
+            usb: Some(batch.usb),
+        })
+    }
     pub fn process(&mut self, batch: Batch) -> RecordedBatch {
         let seq = self.sequence;
         self.sequence += 1;
         let has_frame = !batch.frame.is_empty();
+        let frame_only = self.rate == 10000 && batch.usb.is_some();
         let mut out = RecordedBatch {
             frame: has_frame.then_some(Frame {
                 sequence: seq,
@@ -162,13 +193,20 @@ impl Resampler {
                 raw: batch.frame,
                 gaps: batch.gaps,
                 invalid: batch.invalid,
+                usb: batch.usb,
             }),
-            records: Vec::with_capacity(if self.rate == 10000 {
+            memory_bytes: std::sync::OnceLock::new(),
+            records: Vec::with_capacity(if frame_only {
+                0
+            } else if self.rate == 10000 {
                 batch.samples.len()
             } else {
                 batch.samples.len() / (10000 / self.rate).max(1) as usize + 2
             }),
         };
+        if frame_only {
+            return out;
+        }
         if batch.gaps > 0 {
             if let Some(r) = self.finish() {
                 out.records.push(r);
@@ -262,6 +300,7 @@ pub mod tests {
             received: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             gaps: 0,
             invalid: 0,
+            usb: None,
             samples: (start..start + count)
                 .map(|i| {
                     (
@@ -360,5 +399,37 @@ pub mod tests {
             .validate()
             .is_err());
         }
+    }
+    #[test]
+    fn full_rate_usb_retains_only_frame_and_summary() {
+        let mut decoder = crate::protocol::Decoder::new(
+            crate::protocol::Calibration::parse(&crate::protocol::tests::status()).unwrap(),
+            "synthetic".into(),
+        );
+        let input = decoder
+            .decode(crate::protocol::tests::packet(0), chrono::Utc::now())
+            .unwrap();
+        let mut full_rate = Resampler::new(10000);
+        let recorded = full_rate.process(input.clone());
+        assert_eq!(recorded.record_count(10000), 800);
+        assert!(recorded.records.is_empty());
+        assert!(recorded.frame.as_ref().unwrap().usb.is_some());
+        assert!(recorded.memory() < 5000);
+        let first = Resampler::new(1).process(input.clone());
+        assert_eq!(first.record_count(1), 0);
+        let reduced = Resampler::new(1000).process(input);
+        assert!(!reduced.records.is_empty());
+        assert!(reduced.frame.as_ref().unwrap().usb.is_some());
+    }
+
+    #[test]
+    fn memory_accounting_includes_replay_string_allocations() {
+        let mut input = batch(0, 1);
+        input.frame.clear();
+        input.samples[0].1.device_id = "d".repeat(200_000).into();
+        input.samples[0].1.status = "s".repeat(300_000).into();
+        let recorded = Resampler::new(10000).process(input);
+        assert!(recorded.memory() >= 500_000 + size_of::<RecordedBatch>() + size_of::<Record>());
+        assert_eq!(recorded.memory(), recorded.memory());
     }
 }
