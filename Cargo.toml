@@ -2,6 +2,7 @@
 name = "iot-power-tui"
 version = "0.1.0"
 edition = "2021"
+default-run = "iot-power-tui"
 license = "MIT"
 description = "A terminal application for IoT Power CC USB measurements, charts, and SQLite capture"
 
